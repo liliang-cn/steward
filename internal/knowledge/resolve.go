@@ -57,6 +57,9 @@ func (s *Store) ResolveSpellings(ctx context.Context, dryRun bool) (*SpellingRep
 	if err != nil {
 		return nil, fmt.Errorf("resolve spellings: %w", err)
 	}
+	if !dryRun {
+		s.BumpGeneration()
+	}
 	out := &SpellingReport{Merged: rep.EntitiesMerged, DryRun: dryRun}
 	for _, g := range rep.Groups {
 		out.Groups = append(out.Groups, SpellingGroup{Canonical: g.Canonical, Aliases: g.Aliases})

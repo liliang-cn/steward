@@ -21,6 +21,7 @@ import (
 
 	"github.com/liliang-cn/agent-go/v3/pkg/agent"
 
+	"github.com/liliang-cn/steward/internal/agents"
 	"github.com/liliang-cn/steward/internal/cite"
 	"github.com/liliang-cn/steward/internal/domain"
 	"github.com/liliang-cn/steward/internal/knowledge"
@@ -179,13 +180,14 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	answer, err := s.svc.Ask(r.Context(), req.Question)
+	res, err := s.svc.Run(agents.WithKnowledgeSession(r.Context(), ""), req.Question,
+		agent.WithSessionID(agents.EphemeralSessionID()))
 	s.mu.Unlock()
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "ask failed: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"answer": answer})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"answer": res.Text()})
 }
 
 type chatRequest struct {
@@ -238,7 +240,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	res, err := s.svc.Run(r.Context(), message, agent.WithSessionID(sid))
+	res, err := s.svc.Run(agents.WithKnowledgeSession(r.Context(), sid), message, agent.WithSessionID(sid))
 	s.mu.Unlock()
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "chat failed: "+err.Error())
@@ -357,7 +359,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	// chunks so the client still sees a progressive reveal.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	events, err := s.svc.RunStream(r.Context(), message)
+	events, err := s.svc.RunStreamWithOptions(agents.WithKnowledgeSession(r.Context(), sid), message, agent.WithSessionID(sid))
 	if err != nil {
 		frame(map[string]any{"t": "error", "d": err.Error()})
 		frame(map[string]any{"t": "done"})
@@ -487,7 +489,8 @@ func (s *Server) handleAskStream(w http.ResponseWriter, r *http.Request) {
 	// One ReAct loop at a time; the stream holds the lock for its duration.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	events, err := s.svc.RunStream(r.Context(), question)
+	events, err := s.svc.RunStreamWithOptions(agents.WithKnowledgeSession(r.Context(), ""), question,
+		agent.WithSessionID(agents.EphemeralSessionID()))
 	if err != nil {
 		fmt.Fprintf(w, "event: error\ndata: %s\n\n", err.Error())
 		flusher.Flush()
@@ -654,12 +657,13 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 				"explain the evidence, and give safe, ordered recovery steps.\n\n%s",
 			rep.Brief(10))
 		s.mu.Lock()
-		diag, derr := s.svc.Ask(r.Context(), prompt)
+		res, derr := s.svc.Run(agents.WithKnowledgeSession(r.Context(), ""), prompt,
+			agent.WithSessionID(agents.EphemeralSessionID()))
 		s.mu.Unlock()
 		if derr != nil {
 			resp["diagnosis_error"] = derr.Error()
 		} else {
-			resp["diagnosis"] = diag
+			resp["diagnosis"] = res.Text()
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)

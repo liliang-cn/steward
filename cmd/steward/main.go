@@ -689,6 +689,7 @@ func runChat() {
 	defer store.Close()
 
 	fmt.Println("steward chat — multi-turn (history kept across turns). Type 'exit' to quit.")
+	chatCtx := agents.WithKnowledgeSession(context.Background(), fmt.Sprintf("cli-%d", time.Now().UnixNano()))
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for {
@@ -703,7 +704,7 @@ func runChat() {
 		if line == "exit" || line == "quit" {
 			break
 		}
-		res, err := svc.Chat(context.Background(), line)
+		res, err := svc.Chat(chatCtx, line)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			continue

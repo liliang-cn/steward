@@ -305,6 +305,27 @@ type Store struct {
 	// shared are read-only knowledge bases consulted alongside this one; see
 	// shared.go. This store stays the only one anything is written to.
 	shared []*Store
+
+	// generation increments on every mutation to this store (ingest, purge,
+	// entity merge, attach shared) so query caches invalidate immediately.
+	generation atomic.Uint64
+}
+
+// Generation reports the current mutation counter of this store. Any write,
+// purge, spelling merge or shared-base attachment advances it.
+func (s *Store) Generation() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.generation.Load()
+}
+
+// BumpGeneration advances the store's mutation counter.
+func (s *Store) BumpGeneration() {
+	if s == nil {
+		return
+	}
+	s.generation.Add(1)
 }
 
 // Option customizes a Store at Open time.
@@ -450,6 +471,9 @@ func (s *Store) IngestDoc(ctx context.Context, id, title, content string) error 
 		ChunkSize:  800,
 		Metadata:   map[string]string{"source": "text-knowledge"},
 	})
+	if err == nil {
+		s.BumpGeneration()
+	}
 	return err
 }
 
@@ -798,6 +822,8 @@ func (s *Store) PurgeSource(ctx context.Context, docMatch string, prefix bool) (
 	if err := s.db.Vector().DeleteBatch(ctx, embIDs); err != nil {
 		return 0, 0, fmt.Errorf("delete embeddings: %w", err)
 	}
+	// Vectors are already gone; invalidate caches even if graph cleanup errors later.
+	defer s.BumpGeneration()
 
 	docIDs := make([]string, 0, len(docSet))
 	for id := range docSet {
@@ -1246,6 +1272,9 @@ func (s *Store) IngestSemantic(ctx context.Context, docID, title, content string
 	if err := s.db.InsertTextBatch(ctx, texts, map[string]string{"document_id": docID, "title": title}); err != nil {
 		return fmt.Errorf("embed chunks: %w", err)
 	}
+	// Vectors are stored; bump generation on return so cached queries see both
+	// the new chunks and whatever graph update succeeds below.
+	defer s.BumpGeneration()
 
 	// The document's old graph is replaced only by a new one. An embedder
 	// that is down is the common failure — it happened twice while
@@ -1451,13 +1480,21 @@ type GraphRelation struct {
 
 // EmbedText stores one text under id with a semantic vector (no chunking).
 func (s *Store) EmbedText(ctx context.Context, id, text string, meta map[string]string) error {
-	return s.db.InsertText(ctx, id, text, meta)
+	err := s.db.InsertText(ctx, id, text, meta)
+	if err == nil {
+		s.BumpGeneration()
+	}
+	return err
 }
 
 // EmbedBatch stores a batch of id→text in a single embedder call (one HTTP
 // request for the whole batch), sharing meta across the batch.
 func (s *Store) EmbedBatch(ctx context.Context, texts map[string]string, meta map[string]string) error {
-	return s.db.InsertTextBatch(ctx, texts, meta)
+	err := s.db.InsertTextBatch(ctx, texts, meta)
+	if err == nil {
+		s.BumpGeneration()
+	}
+	return err
 }
 
 // UpsertEntities writes graph entity nodes (keyed by Name).
@@ -1471,6 +1508,9 @@ func (s *Store) UpsertEntities(ctx context.Context, docID string, ents []GraphEn
 	}
 	s.keepDeclaredTypes(ctx, in)
 	_, err := s.tb.UpsertEntities(ctx, cortexdb.ToolUpsertEntitiesRequest{DocumentID: docID, Entities: in})
+	if err == nil {
+		s.BumpGeneration()
+	}
 	return err
 }
 
@@ -1484,6 +1524,9 @@ func (s *Store) UpsertRelations(ctx context.Context, docID string, rels []GraphR
 		in = append(in, cortexdb.ToolRelationInput{From: r.From, To: r.To, Type: r.Type, Weight: r.Weight, Metadata: r.Metadata})
 	}
 	_, err := s.tb.UpsertRelations(ctx, cortexdb.ToolUpsertRelationsRequest{DocumentID: docID, Relations: in})
+	if err == nil {
+		s.BumpGeneration()
+	}
 	return err
 }
 

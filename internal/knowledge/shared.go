@@ -20,10 +20,15 @@ import (
 // AttachShared adds read-only bases to search alongside s. The Store takes
 // ownership and closes them on Close.
 func (s *Store) AttachShared(shared ...*Store) {
+	added := false
 	for _, sh := range shared {
 		if sh != nil && sh != s {
 			s.shared = append(s.shared, sh)
+			added = true
 		}
+	}
+	if added {
+		s.BumpGeneration()
 	}
 }
 

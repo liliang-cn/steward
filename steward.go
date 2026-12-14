@@ -347,12 +347,17 @@ func (a *Agent) Domain() *Domain { return a.dom }
 // Ask runs one ReAct turn (probes + knowledge_search + red-line wall) and returns
 // the grounded answer.
 func (a *Agent) Ask(ctx context.Context, question string) (string, error) {
-	return a.svc.Ask(ctx, question)
+	res, err := a.svc.Run(agents.WithKnowledgeSession(ctx, ""), question,
+		agent.WithSessionID(agents.EphemeralSessionID()))
+	if err != nil {
+		return "", err
+	}
+	return res.Text(), nil
 }
 
 // Diagnose is Ask framed for troubleshooting a symptom.
 func (a *Agent) Diagnose(ctx context.Context, symptom string) (string, error) {
-	return a.svc.Ask(ctx, "Troubleshoot this symptom and give the safest recovery steps:\n"+symptom)
+	return a.Ask(ctx, "Troubleshoot this symptom and give the safest recovery steps:\n"+symptom)
 }
 
 // maxToolRounds caps the ReAct tool-call budget per turn so a model that fails to
@@ -394,7 +399,13 @@ func jsonCompact(v any) string {
 // Chat runs a turn within a persistent session: history keyed by sessionID is
 // loaded and saved by the agent, so follow-ups remember earlier turns.
 func (a *Agent) Chat(ctx context.Context, sessionID, message string) (string, error) {
-	res, err := a.svc.Run(ctx, message, agent.WithSessionID(sessionID), agent.WithMaxTurns(maxToolRounds))
+	sid := strings.TrimSpace(sessionID)
+	ctx = agents.WithKnowledgeSession(ctx, sid)
+	runSessionID := sid
+	if runSessionID == "" {
+		runSessionID = agents.EphemeralSessionID()
+	}
+	res, err := a.svc.Run(ctx, message, agent.WithSessionID(runSessionID), agent.WithMaxTurns(maxToolRounds))
 	if err != nil {
 		return "", err
 	}
@@ -600,10 +611,13 @@ func (a *Agent) Stream(ctx context.Context, sessionID, question string, on func(
 			on(Event{Kind: EventApproval, Tool: ap.Tool, Args: ap.Args, Approval: &ap})
 		})
 	}
-	opts := []agent.RunOption{agent.WithMaxTurns(maxToolRounds)}
-	if sessionID != "" {
-		opts = append(opts, agent.WithSessionID(sessionID))
+	sid := strings.TrimSpace(sessionID)
+	ctx = agents.WithKnowledgeSession(ctx, sid)
+	runSessionID := sid
+	if runSessionID == "" {
+		runSessionID = agents.EphemeralSessionID()
 	}
+	opts := []agent.RunOption{agent.WithMaxTurns(maxToolRounds), agent.WithSessionID(runSessionID)}
 	events, err := a.svc.RunStreamWithOptions(ctx, question, opts...)
 	if err != nil {
 		if dbg {

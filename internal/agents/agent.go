@@ -8,11 +8,14 @@ package agents
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/liliang-cn/agent-go/v3/pkg/agent"
 	agdomain "github.com/liliang-cn/agent-go/v3/pkg/domain"
@@ -191,12 +194,16 @@ func Build(cfg config.Config, dom *domain.Domain) (*agent.Service, *knowledge.St
 	// feature outright, so plain function-calling is now the only mode: still
 	// iterative ReAct tool use, still a single clean text answer in FinalResult,
 	// which is the shape an ask/diagnose agent wants.
+	kbCache := newKBCache()
+	sessMem := newSessionMemory(store.Generation)
+
 	svc, err := agent.New("steward").
 		WithSystemPrompt(dom.Persona + groundingDirective + citationDirective).
 		WithLLM(llm).
 		WithEmbedder(emb).
 		WithSkills(). // loads ~/.agentgo/skills (understand-* codebase-comprehension skills)
 		WithDBPath(cfg.DBPath).
+		WithExtensions(&sessionKnowledgeExtension{mem: sessMem}).
 		Build()
 	if err != nil {
 		store.Close()
@@ -210,8 +217,8 @@ func Build(cfg config.Config, dom *domain.Domain) (*agent.Service, *knowledge.St
 		return nil, nil, nil, fmt.Errorf("compile red-lines: %w", err)
 	}
 	registerProbes(svc, dom.Probes, filter)
-	registerKnowledgeSearch(svc, store)
-	registerGraphWalk(svc, store, dom.RelationTypes)
+	registerKnowledgeSearch(svc, store, kbCache, sessMem)
+	registerGraphWalk(svc, store, dom.RelationTypes, kbCache, sessMem)
 	registerSafetyLint(svc, filter)
 	registerSuggestAction(svc, filter)
 	return svc, store, llm, nil
@@ -370,7 +377,7 @@ Grounding (required):
 // It is registered only when the domain declares a relation vocabulary. With no
 // relations to name, the tool degrades to "give me any neighbour", which
 // knowledge_search already does better because it also brings the text.
-func registerGraphWalk(svc *agent.Service, store *knowledge.Store, relations []string) {
+func registerGraphWalk(svc *agent.Service, store *knowledge.Store, relations []string, cache *kbCache, mem *sessionMemory) {
 	if len(relations) == 0 {
 		return
 	}
@@ -395,7 +402,7 @@ func registerGraphWalk(svc *agent.Service, store *knowledge.Store, relations []s
 		},
 		"required": []string{"entity"},
 	}
-	svc.AddTool("graph_walk",
+	svc.AddToolWithMetadata("graph_walk",
 		"Follow the knowledge graph from a named thing along a relation, in a stated direction. "+
 			"Use this when the question is about how two kinds of thing are connected and you can name "+
 			"the starting one — \"which pools back r0\", \"what does this promoter config promote\", "+
@@ -403,49 +410,81 @@ func registerGraphWalk(svc *agent.Service, store *knowledge.Store, relations []s
 			"text, so it neither invents nor omits. Use knowledge_search instead when you need the prose: "+
 			"procedures, causes, incident history.",
 		params,
-		func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
-			entity, _ := args["entity"].(string)
-			relation, _ := args["relation"].(string)
-			direction, _ := args["direction"].(string)
+		graphWalkHandler(store, cache, mem),
+		agent.ToolMetadata{ReadOnly: true, ConcurrencySafe: true})
+}
 
-			res, err := store.Walk(ctx, entity, relation, direction)
-			if err != nil {
-				return map[string]interface{}{"ok": false, "error": err.Error()}, nil
+func graphWalkHandler(store kbQuerier, cache *kbCache, mem *sessionMemory) func(context.Context, map[string]interface{}) (interface{}, error) {
+	return func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
+		entity, _ := args["entity"].(string)
+		relation, _ := args["relation"].(string)
+		direction, _ := args["direction"].(string)
+
+		started := time.Now()
+		var (
+			res *knowledge.WalkResult
+			hit bool
+			gen uint64
+			err error
+		)
+		if cache != nil {
+			res, hit, gen, err = cache.Walk(ctx, store, entity, relation, direction)
+		} else {
+			gen = store.Generation()
+			res, err = store.Walk(ctx, entity, relation, direction)
+		}
+		if debugLoggingEnabled() {
+			cacheState := "miss"
+			if hit {
+				cacheState = "hit"
 			}
-			out := map[string]interface{}{
-				"ok":    true,
-				"from":  res.From,
-				"steps": res.Steps,
+			steps := 0
+			if res != nil {
+				steps = len(res.Steps)
 			}
-			if len(res.Steps) == 0 {
-				// An empty walk and a walk that found nothing are the same
-				// shape, and the difference matters: the graph genuinely not
-				// connecting two things is a finding, while a name it never
-				// heard of is a dead end to back out of rather than report.
-				if res.Match == "" {
-					out["instruction"] = "The graph holds nothing by that name. Check the spelling against " +
-						"something you retrieved, or use knowledge_search to find what it is called."
-				} else {
-					out["instruction"] = "That entity exists in the graph but nothing is connected to it " +
-						"this way. Say so plainly rather than substituting a guess."
-				}
-				return out, nil
-			}
-			// A "contains" match resolved a name by substring, so the walk may
-			// have started somewhere adjacent to what was asked about.
-			if res.Match == "contains" {
-				out["note"] = "The starting name matched loosely; confirm " + res.From + " is what you meant."
-			}
-			if !res.Typed && relation != "" {
-				out["note"] = "This relation declares no ends, so every edge of that type was followed " +
-					"whatever it connects — the directions are the edges' own."
+			log.Printf("[steward]   ◈ graph_walk cache=%s gen=%d entity=%q relation=%q direction=%q steps=%d dur=%s err=%v",
+				cacheState, gen, entity, relation, direction, steps, time.Since(started).Round(time.Millisecond), err)
+		}
+		if err != nil {
+			return map[string]interface{}{"ok": false, "error": err.Error()}, nil
+		}
+		if sid := knowledgeSessionFromContext(ctx); sid != "" && mem != nil && len(res.Steps) > 0 {
+			mem.RecordWalk(sid, gen, res)
+		}
+		out := map[string]interface{}{
+			"ok":    true,
+			"from":  res.From,
+			"steps": res.Steps,
+		}
+		if len(res.Steps) == 0 {
+			// An empty walk and a walk that found nothing are the same
+			// shape, and the difference matters: the graph genuinely not
+			// connecting two things is a finding, while a name it never
+			// heard of is a dead end to back out of rather than report.
+			if res.Match == "" {
+				out["instruction"] = "The graph holds nothing by that name. Check the spelling against " +
+					"something you retrieved, or use knowledge_search to find what it is called."
+			} else {
+				out["instruction"] = "That entity exists in the graph but nothing is connected to it " +
+					"this way. Say so plainly rather than substituting a guess."
 			}
 			return out, nil
-		})
+		}
+		// A "contains" match resolved a name by substring, so the walk may
+		// have started somewhere adjacent to what was asked about.
+		if res.Match == "contains" {
+			out["note"] = "The starting name matched loosely; confirm " + res.From + " is what you meant."
+		}
+		if !res.Typed && relation != "" {
+			out["note"] = "This relation declares no ends, so every edge of that type was followed " +
+				"whatever it connects — the directions are the edges' own."
+		}
+		return out, nil
+	}
 }
 
 // registerKnowledgeSearch exposes the GraphRAG knowledge base as a tool.
-func registerKnowledgeSearch(svc *agent.Service, store *knowledge.Store) {
+func registerKnowledgeSearch(svc *agent.Service, store *knowledge.Store, cache *kbCache, mem *sessionMemory) {
 	params := map[string]interface{}{
 		"type": "object",
 		"properties": map[string]interface{}{
@@ -456,89 +495,122 @@ func registerKnowledgeSearch(svc *agent.Service, store *knowledge.Store) {
 		},
 		"required": []string{"query"},
 	}
-	empties := 0
-	svc.AddTool("knowledge_search",
+	svc.AddToolWithMetadata("knowledge_search",
 		"Search the GraphRAG knowledge base (code, docs, recovery procedures, source error strings). "+
 			"Returns the top hits plus what is one hop away along the knowledge graph (the domain's "+
 			"own relations, or code edges when it declares none), so a symptom arrives with the "+
 			"things it is connected to.",
 		params,
-		func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
-			query, _ := args["query"].(string)
-			gr, err := store.SearchGraph(ctx, query, 4)
-			if err != nil {
-				return map[string]interface{}{"ok": false, "error": err.Error()}, nil
+		knowledgeSearchHandler(store, cache, mem),
+		agent.ToolMetadata{ReadOnly: true, ConcurrencySafe: true})
+}
+
+func knowledgeSearchHandler(store kbQuerier, cache *kbCache, mem *sessionMemory) func(context.Context, map[string]interface{}) (interface{}, error) {
+	var empties atomic.Int64
+	return func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
+		query, _ := args["query"].(string)
+		started := time.Now()
+		var (
+			gr  *knowledge.GraphResult
+			hit bool
+			gen uint64
+			err error
+		)
+		if cache != nil {
+			gr, hit, gen, err = cache.SearchGraph(ctx, store, query, 4)
+		} else {
+			gen = store.Generation()
+			gr, err = store.SearchGraph(ctx, query, 4)
+		}
+		if debugLoggingEnabled() {
+			cacheState := "miss"
+			if hit {
+				cacheState = "hit"
 			}
-			// Tag each hit [S1], [S2]… so the model can cite it inline. The tag's
-			// source is the chunk's document id (file path / doc identifier).
-			hits := make([]map[string]interface{}, 0, len(gr.Hits))
-			for _, h := range gr.Hits {
-				hits = append(hits, map[string]interface{}{
-					"cite":     cite.Label(h.DocumentID),
-					"source":   h.DocumentID,
-					"content":  h.Content,
-					"score":    h.Score,
-					"entities": h.Entities,
-				})
+			nHits, nNeighbors := 0, 0
+			if gr != nil {
+				nHits = len(gr.Hits)
+				nNeighbors = len(gr.Neighbors)
 			}
-			if len(hits) == 0 {
-				// A miss must not look like a success with an empty list, and
-				// must NOT carry the citation hint. Returning ok plus "cite
-				// each grounded statement" for zero hits is what taught the
-				// model to keep rephrasing the query and then answer from its
-				// own memory in citation format — an ungrounded answer wearing
-				// the shape of a grounded one, which is worse than a refusal
-				// because it reads as sourced.
-				empties++
-				out := map[string]interface{}{
-					"ok":    true,
-					"hits":  hits,
-					"found": false,
-					"instruction": "The knowledge base has nothing on this. Do NOT answer from memory as " +
-						"though it were documented, and do not write a Sources section: say plainly that " +
-						"the knowledge base does not cover it, then answer only from what you can observe " +
-						"with the other tools, or say you do not know.",
-				}
-				if empties >= maxEmptySearches {
-					// Rephrasing does not conjure documents that were never
-					// ingested. Five near-identical misses in one turn is a
-					// pattern worth stopping, not repeating.
-					out["instruction"] = "The knowledge base has returned nothing for " +
-						strconv.Itoa(empties) + " consecutive queries. Stop searching it — rewording " +
-						"will not find documents that were never ingested. Say the knowledge base does " +
-						"not cover this, then rely on the other tools or say you do not know."
-					out["stop_searching"] = true
-				}
-				return out, nil
+			log.Printf("[steward]   ◈ knowledge_search cache=%s gen=%d query=%q hits=%d neighbors=%d dur=%s err=%v",
+				cacheState, gen, query, nHits, nNeighbors, time.Since(started).Round(time.Millisecond), err)
+		}
+		if err != nil {
+			return map[string]interface{}{"ok": false, "error": err.Error()}, nil
+		}
+		// Tag each hit [S1], [S2]… so the model can cite it inline. The tag's
+		// source is the chunk's document id (file path / doc identifier).
+		hits := make([]map[string]interface{}, 0, len(gr.Hits))
+		for _, h := range gr.Hits {
+			hits = append(hits, map[string]interface{}{
+				"cite":     cite.Label(h.DocumentID),
+				"source":   h.DocumentID,
+				"content":  h.Content,
+				"score":    h.Score,
+				"entities": h.Entities,
+			})
+		}
+		if len(hits) == 0 {
+			// A miss must not look like a success with an empty list, and
+			// must NOT carry the citation hint. Returning ok plus "cite
+			// each grounded statement" for zero hits is what taught the
+			// model to keep rephrasing the query and then answer from its
+			// own memory in citation format — an ungrounded answer wearing
+			// the shape of a grounded one, which is worse than a refusal
+			// because it reads as sourced.
+			n := int(empties.Add(1))
+			out := map[string]interface{}{
+				"ok":    true,
+				"hits":  hits,
+				"found": false,
+				"instruction": "The knowledge base has nothing on this. Do NOT answer from memory as " +
+					"though it were documented, and do not write a Sources section: say plainly that " +
+					"the knowledge base does not cover it, then answer only from what you can observe " +
+					"with the other tools, or say you do not know.",
 			}
-			empties = 0
-			// Retrieval always returns SOMETHING. The relevance gate is
-			// query-relative by design — raw scores vary several-fold between
-			// queries, so an absolute floor either keeps everything or empties
-			// the result — which means the best chunk survives however far off
-			// topic it is. Ask a question the corpus does not cover and the
-			// nearest unrelated document comes back looking exactly like an
-			// answer, and gets cited as one.
-			//
-			// No threshold can fix that here, so the judgement is handed to the
-			// model, which can actually tell whether a chunk is about the
-			// question. It is told to check, and told what to do when the
-			// answer is no. The instruction is not a suggestion in the persona
-			// — it rides with the evidence it applies to.
-			return map[string]interface{}{
-				"ok":                true,
-				"hits":              hits,
-				"found":             true,
-				"related_via_graph": graphNeighbors(gr.Neighbors),
-				"relevance_check": "These are the closest chunks in the corpus, NOT necessarily relevant ones — " +
-					"retrieval always returns its best match even when the corpus does not cover the question. " +
-					"Read them before relying on them. If they are not about what was asked, say the knowledge " +
-					"base does not cover it and do not cite them.",
-				"citation_hint": "Cite ONLY the chunks you actually used, inline with their [cite] label, and list " +
-					"just those labels under a final Sources section. Citing a chunk you did not use claims " +
-					"grounding you do not have.",
-			}, nil
-		})
+			if n >= maxEmptySearches {
+				// Rephrasing does not conjure documents that were never
+				// ingested. Five near-identical misses in one turn is a
+				// pattern worth stopping, not repeating.
+				out["instruction"] = "The knowledge base has returned nothing for " +
+					strconv.Itoa(n) + " consecutive queries. Stop searching it — rewording " +
+					"will not find documents that were never ingested. Say the knowledge base does " +
+					"not cover this, then rely on the other tools or say you do not know."
+				out["stop_searching"] = true
+			}
+			return out, nil
+		}
+		empties.Store(0)
+		if sid := knowledgeSessionFromContext(ctx); sid != "" && mem != nil {
+			mem.RecordSearch(sid, gen, gr)
+		}
+		// Retrieval always returns SOMETHING. The relevance gate is
+		// query-relative by design — raw scores vary several-fold between
+		// queries, so an absolute floor either keeps everything or empties
+		// the result — which means the best chunk survives however far off
+		// topic it is. Ask a question the corpus does not cover and the
+		// nearest unrelated document comes back looking exactly like an
+		// answer, and gets cited as one.
+		//
+		// No threshold can fix that here, so the judgement is handed to the
+		// model, which can actually tell whether a chunk is about the
+		// question. It is told to check, and told what to do when the
+		// answer is no. The instruction is not a suggestion in the persona
+		// — it rides with the evidence it applies to.
+		return map[string]interface{}{
+			"ok":                true,
+			"hits":              hits,
+			"found":             true,
+			"related_via_graph": graphNeighbors(gr.Neighbors),
+			"relevance_check": "These are the closest chunks in the corpus, NOT necessarily relevant ones — " +
+				"retrieval always returns its best match even when the corpus does not cover the question. " +
+				"Read them before relying on them. If they are not about what was asked, say the knowledge " +
+				"base does not cover it and do not cite them.",
+			"citation_hint": "Cite ONLY the chunks you actually used, inline with their [cite] label, and list " +
+				"just those labels under a final Sources section. Citing a chunk you did not use claims " +
+				"grounding you do not have.",
+		}, nil
+	}
 }
 
 // graphNeighbors renders one-hop neighbours for the model, with the direction
