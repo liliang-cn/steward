@@ -309,6 +309,29 @@ type Store struct {
 	// generation increments on every mutation to this store (ingest, purge,
 	// entity merge, attach shared) so query caches invalidate immediately.
 	generation atomic.Uint64
+
+	// execDB is an optional dedicated CortexDB instance holding the agent's
+	// execution graph (runs, steps, token/cost audit). Stored separately from db
+	// so run traces never pollute the product knowledge graph or drift checks.
+	execDB *cortexdb.DB
+}
+
+// AttachExecutionDB attaches a dedicated CortexDB execution-graph store whose
+// lifecycle is closed alongside this Store.
+func (s *Store) AttachExecutionDB(db *cortexdb.DB) {
+	if s == nil {
+		return
+	}
+	s.execDB = db
+}
+
+// ExecutionDB returns the attached execution-graph CortexDB, or nil if audit
+// recording is disabled.
+func (s *Store) ExecutionDB() *cortexdb.DB {
+	if s == nil {
+		return nil
+	}
+	return s.execDB
 }
 
 // Generation reports the current mutation counter of this store. Any write,
@@ -458,6 +481,9 @@ func Open(dbPath, embBaseURL, embAPIKey, embModel string, embDim int, opts ...Op
 func (s *Store) Close() error {
 	for _, sh := range s.shared {
 		_ = sh.Close()
+	}
+	if s.execDB != nil {
+		_ = s.execDB.Close()
 	}
 	return s.db.Close()
 }

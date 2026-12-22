@@ -32,6 +32,7 @@ import (
 
 	"github.com/liliang-cn/agent-go/v3/pkg/agent"
 	"github.com/liliang-cn/agent-go/v3/pkg/mcp"
+	"github.com/liliang-cn/cortexdb/v2/pkg/cortexdb"
 
 	"github.com/liliang-cn/steward/internal/agents"
 	"github.com/liliang-cn/steward/internal/cite"
@@ -73,6 +74,14 @@ type (
 	Verdict = safety.Verdict
 	// LogReport is the result of triaging a log file/dir/archive.
 	LogReport = loganalyze.Report
+	// ExecutionRun is one recorded agent run in the CortexDB execution graph.
+	ExecutionRun = cortexdb.Run
+	// ExecutionStep is one LLM or tool step inside a recorded agent run.
+	ExecutionStep = cortexdb.Step
+	// ExecutionCostStatsRequest filters cost/latency aggregation across recorded runs.
+	ExecutionCostStatsRequest = cortexdb.ExecutionCostStatsRequest
+	// ExecutionCostStatsResponse reports token, cost, success-rate, and latency stats.
+	ExecutionCostStatsResponse = cortexdb.ExecutionCostStatsResponse
 )
 
 // Config configures an Agent. Every zero-valued field falls back to its STEWARD_*
@@ -93,6 +102,9 @@ type Config struct {
 	// STEWARD_SHARED_KNOWLEDGE_DBS (comma-separated). Nothing is written to them.
 	SharedKnowledgeDBPaths []string
 	SessionDBPath          string // STEWARD_DB_PATH (default ./data/steward.db)
+	ExecutionDBPath        string // STEWARD_EXECUTION_DB_PATH (default execution.db beside SessionDBPath)
+	DisableExecutionAudit  bool   // disable CortexDB execution-graph run/cost recording
+	DisablePromptCache     bool   // disable explicit prompt-cache breakpoints on LLM calls
 
 	// alchemy, the extraction service. With an address, Ingest reads prose
 	// through alchemy: every node and edge carries provenance, and a
@@ -205,6 +217,15 @@ func New(cfg Config) (*Agent, error) {
 	}
 	if cfg.SessionDBPath != "" {
 		c.DBPath = cfg.SessionDBPath
+	}
+	if cfg.ExecutionDBPath != "" {
+		c.ExecutionDBPath = cfg.ExecutionDBPath
+	}
+	if cfg.DisableExecutionAudit {
+		c.ExecutionAudit = false
+	}
+	if cfg.DisablePromptCache {
+		c.PromptCache = false
 	}
 	if cfg.AlchemyAddr != "" {
 		c.AlchemyAddr, c.AlchemyToken, c.AlchemyTLS = cfg.AlchemyAddr, cfg.AlchemyToken, cfg.AlchemyTLS
@@ -766,3 +787,32 @@ const (
 	WalkIn   = knowledge.WalkIn
 	WalkBoth = knowledge.WalkBoth
 )
+
+// Runs returns recent recorded runs from the dedicated CortexDB execution graph.
+// Returns nil, nil when execution audit is disabled.
+func (a *Agent) Runs(ctx context.Context, limit int) ([]ExecutionRun, error) {
+	execDB := a.store.ExecutionDB()
+	if execDB == nil {
+		return nil, nil
+	}
+	return execDB.ListRuns(ctx, cortexdb.RunQuery{Limit: limit})
+}
+
+// RunSteps returns the ordered LLM and tool steps recorded for one run ID.
+func (a *Agent) RunSteps(ctx context.Context, runID string) ([]ExecutionStep, error) {
+	execDB := a.store.ExecutionDB()
+	if execDB == nil {
+		return nil, nil
+	}
+	return execDB.RunSteps(ctx, runID)
+}
+
+// ExecutionCostStats returns aggregated token, cost, success-rate, and latency
+// statistics across recorded runs.
+func (a *Agent) ExecutionCostStats(ctx context.Context, req ExecutionCostStatsRequest) (*ExecutionCostStatsResponse, error) {
+	execDB := a.store.ExecutionDB()
+	if execDB == nil {
+		return nil, nil
+	}
+	return execDB.ExecutionCostStats(ctx, req)
+}

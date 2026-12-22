@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -18,8 +19,10 @@ import (
 	"time"
 
 	"github.com/liliang-cn/agent-go/v3/pkg/agent"
+	"github.com/liliang-cn/agent-go/v3/pkg/cortexbridge"
 	agdomain "github.com/liliang-cn/agent-go/v3/pkg/domain"
 	"github.com/liliang-cn/agent-go/v3/pkg/providers"
+	"github.com/liliang-cn/cortexdb/v2/pkg/cortexdb"
 
 	"github.com/liliang-cn/steward/internal/alchemyclient"
 	"github.com/liliang-cn/steward/internal/apigraph"
@@ -197,14 +200,35 @@ func Build(cfg config.Config, dom *domain.Domain) (*agent.Service, *knowledge.St
 	kbCache := newKBCache()
 	sessMem := newSessionMemory(store.Generation)
 
-	svc, err := agent.New("steward").
+	builder := agent.New("steward").
 		WithSystemPrompt(dom.Persona + groundingDirective + citationDirective).
 		WithLLM(llm).
 		WithEmbedder(emb).
 		WithSkills(). // loads ~/.agentgo/skills (understand-* codebase-comprehension skills)
 		WithDBPath(cfg.DBPath).
-		WithExtensions(&sessionKnowledgeExtension{mem: sessMem}).
-		Build()
+		WithPromptCache(cfg.PromptCache).
+		WithExtensions(&sessionKnowledgeExtension{mem: sessMem})
+
+	if cfg.ExecutionAudit {
+		execPath := resolveExecutionDBPath(cfg)
+		if execPath != ":memory:" {
+			if dir := filepath.Dir(execPath); dir != "" && dir != "." {
+				_ = os.MkdirAll(dir, 0o755)
+			}
+		}
+		execDB, execErr := cortexdb.Open(cortexdb.DefaultConfig(execPath))
+		if execErr != nil {
+			log.Printf("execution audit disabled (open %s): %v", execPath, execErr)
+		} else {
+			store.AttachExecutionDB(execDB)
+			builder = builder.WithObserver(cortexbridge.NewExecutionObserver(
+				execDB,
+				cortexbridge.WithExecutionRunPrefix("steward:"),
+			))
+		}
+	}
+
+	svc, err := builder.Build()
 	if err != nil {
 		store.Close()
 		return nil, nil, nil, fmt.Errorf("build agent: %w", err)
