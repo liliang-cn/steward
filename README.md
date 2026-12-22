@@ -93,6 +93,9 @@ POST /diagnose       {question}                  → {answer}        (troublesho
 POST /search         {query, top_k}              → {hits}
 POST /search-graph   {query, top_k}              → {hits, related_via_graph}
 POST /analyze-log    multipart 'log' file OR {path}   → triage groups; ?diagnose=true adds AI root-cause
+GET  /runs           ?limit=50&status=&agent=         → recorded agent runs (CortexDB execution graph)
+GET  /runs/stats     ?since=&until=&kind=&model_id=   → aggregated token, cost, success-rate, p50/p95 latency
+GET  /runs/detail    ?id=<run_id>                     → run metadata + ordered LLM/tool steps
 ```
 
 Multi-turn history is keyed by `session_id` and persisted by agent-go's session
@@ -115,6 +118,9 @@ STEWARD_LLM_REASONING_EFFORT  reasoning_effort sent on every chat call ("none", 
                         reasoning model (qwen3.x on ollama) thinks before every call without it
 STEWARD_EMB_API_KEY     embedder key                  STEWARD_EMB_BASE_URL / STEWARD_EMB_MODEL / STEWARD_EMB_DIM
 STEWARD_KNOWLEDGE_DB_PATH  cortexdb path (default ./data/knowledge.db)
+STEWARD_EXECUTION_DB_PATH  dedicated cortexdb path for run/cost audit (default execution.db beside STEWARD_DB_PATH)
+STEWARD_EXECUTION_AUDIT    record agent runs & steps into execution graph (default on; set "off" to disable)
+STEWARD_PROMPT_CACHE       explicit prompt-cache breakpoints on LLM calls (default on; set "off" to disable)
 STEWARD_HTTP_ADDR       HTTP API listen address for `serve` (default :7634)
 STEWARD_CONV_MEMORY     cross-session chat memory on /chat (default on; set "off" to disable)
 STEWARD_UNDERSTAND_CMD  command run in a repo to produce knowledge-graph.json

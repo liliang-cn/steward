@@ -120,6 +120,9 @@ func (s *Server) Routes() http.Handler {
 	api.HandleFunc("/graph", s.handleGraph)              // subgraph seeded by ?q=
 	api.HandleFunc("/graph/expand", s.handleGraphExpand) // one-hop expand ?id=
 	api.HandleFunc("/analyze-log", s.limited(s.handleAnalyzeLog))
+	api.HandleFunc("/runs", s.handleRuns)
+	api.HandleFunc("/runs/stats", s.handleRunsStats)
+	api.HandleFunc("/runs/detail", s.handleRunDetail)
 
 	mux := http.NewServeMux()
 	mux.Handle("/api/", http.StripPrefix("/api", api))

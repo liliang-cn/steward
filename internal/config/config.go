@@ -23,8 +23,20 @@ type Config struct {
 	EmbAPIKey  string
 	EmbModel   string
 
-	// On-disk store for the agent's graph memory (cortexdb).
+	// On-disk store for the agent's session history.
 	DBPath string
+	// On-disk CortexDB store for the execution graph (runs, tool calls, token/cost
+	// audit). Kept separate from KnowledgeDBPath so run traces never pollute the
+	// product knowledge graph or ontology drift checks. Defaults to execution.db
+	// beside DBPath (or :memory: when DBPath is :memory:).
+	ExecutionDBPath string
+	// ExecutionAudit enables recording every agent run and step into ExecutionDBPath
+	// via cortexbridge.ExecutionObserver (default true; set STEWARD_EXECUTION_AUDIT=off).
+	ExecutionAudit bool
+	// PromptCache enables explicit prompt-cache breakpoints on agent-go LLM calls
+	// with automatic fallback on providers that reject cache markers (default true;
+	// set STEWARD_PROMPT_CACHE=off).
+	PromptCache bool
 
 	// Knowledge base (GraphRAG over the active domain's material).
 	KnowledgeDBPath string
@@ -62,6 +74,9 @@ func Load() Config {
 		EmbAPIKey:              env("STEWARD_EMB_API_KEY", llmKey),
 		EmbModel:               env("STEWARD_EMB_MODEL", "text-embedding-3-small"),
 		DBPath:                 env("STEWARD_DB_PATH", "./data/steward.db"),
+		ExecutionDBPath:        Getenv("STEWARD_EXECUTION_DB_PATH"),
+		ExecutionAudit:         envBoolDefault("STEWARD_EXECUTION_AUDIT", true),
+		PromptCache:            envBoolDefault("STEWARD_PROMPT_CACHE", true),
 		KnowledgeDBPath:        env("STEWARD_KNOWLEDGE_DB_PATH", "./data/knowledge.db"),
 		EmbDim:                 envInt("STEWARD_EMB_DIM", 1536),
 		SharedKnowledgeDBPaths: splitList(Getenv("STEWARD_SHARED_KNOWLEDGE_DBS")),
@@ -101,11 +116,18 @@ func Getenv(key string) string {
 // envBool is true for 1/true/yes/on, case-insensitively, and false for
 // anything else including unset.
 func envBool(key string) bool {
+	return envBoolDefault(key, false)
+}
+
+func envBoolDefault(key string, def bool) bool {
 	switch strings.ToLower(strings.TrimSpace(Getenv(key))) {
 	case "1", "true", "yes", "on":
 		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
 	}
-	return false
 }
 
 func envInt(key string, def int) int {
