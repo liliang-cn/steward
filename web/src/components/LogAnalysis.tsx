@@ -2,13 +2,15 @@ import { useRef, useState } from "react";
 import { gsap } from "gsap";
 import { UploadCloud, FileWarning, Loader2, Stethoscope } from "lucide-react";
 import { Card, Badge } from "@/components/ui/primitives";
+import { api, apiError } from "@/lib/api";
 
 type Finding = { Severity: string; Count: number; Files: string[]; Sample: { Message: string; File: string; Line: number; Context: string[] } };
-type Report = { files_scanned: number; files_total: number; findings: number; groups: Finding[]; diagnosis?: string };
+type Report = { files_scanned: number; files_total: number; findings: number; groups: Finding[]; diagnosis?: string; diagnosis_error?: string };
 
 export function LogAnalysis() {
   const [busy, setBusy] = useState(false);
   const [rep, setRep] = useState<Report | null>(null);
+  const [error, setError] = useState("");
   const [name, setName] = useState("");
   const [drag, setDrag] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -17,11 +19,13 @@ export function LogAnalysis() {
   async function upload(file: File) {
     setBusy(true);
     setRep(null);
+    setError("");
     setName(file.name);
     try {
       const fd = new FormData();
       fd.append("log", file);
-      const r = await fetch("/api/analyze-log?diagnose=true", { method: "POST", body: fd });
+      const r = await api("/api/analyze-log?diagnose=true", { method: "POST", body: fd });
+      if (!r.ok) throw new Error(await apiError(r));
       const data: Report = await r.json();
       setRep(data);
       requestAnimationFrame(() => {
@@ -30,6 +34,8 @@ export function LogAnalysis() {
             x: -16, opacity: 0, duration: 0.35, stagger: 0.04, ease: "power2.out",
           });
       });
+    } catch (e: any) {
+      setError(e?.message || String(e));
     } finally {
       setBusy(false);
     }
@@ -50,7 +56,7 @@ export function LogAnalysis() {
       >
         <UploadCloud className={`h-8 w-8 ${drag ? "text-primary" : "text-muted-foreground"}`} />
         <p className="mt-2 text-sm font-medium">Drop a log, sosreport, or archive</p>
-        <p className="text-xs text-muted-foreground">.log · .tar.gz · .zip · .gz — or click to browse</p>
+        <p className="text-xs text-muted-foreground">.log · .tar.gz · .tar.xz · .zip · .gz — or click to browse</p>
         <input
           ref={inputRef}
           type="file"
@@ -64,6 +70,8 @@ export function LogAnalysis() {
           <Loader2 className="h-4 w-4 animate-spin" /> Analyzing {name}…
         </div>
       )}
+
+      {error && <p className="mt-6 text-center text-sm text-red-400">Could not analyze {name}: {error}</p>}
 
       {rep && (
         <div className="mt-4 flex-1 space-y-4 overflow-y-auto pr-1">
@@ -82,6 +90,8 @@ export function LogAnalysis() {
               <p className="whitespace-pre-wrap text-sm leading-relaxed text-foreground/90">{rep.diagnosis}</p>
             </Card>
           )}
+
+          {rep.diagnosis_error && <p className="text-sm text-red-400">No AI diagnosis: {rep.diagnosis_error}</p>}
 
           <div ref={listRef} className="space-y-2">
             {rep.groups.slice(0, 15).map((g, i) => (

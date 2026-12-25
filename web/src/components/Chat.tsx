@@ -4,6 +4,7 @@ import { SendHorizonal, Sparkles, User, Loader2, Check, Search, Network, Termina
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/primitives";
 import { Markdown } from "@/components/Markdown";
+import { api, apiError } from "@/lib/api";
 
 type Tool = { name: string; args?: Record<string, unknown>; done: boolean; count: number };
 type Msg = { role: "user" | "assistant"; content: string; tools: Tool[] };
@@ -85,11 +86,12 @@ export function Chat() {
     setMessages((m) => [...m, { role: "user", content: text, tools: [] }, { role: "assistant", content: "", tools: [] }]);
 
     try {
-      const res = await fetch("/api/chat/stream", {
+      const res = await api("/api/chat/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sid.current, message: text }),
       });
+      if (!res.ok) throw new Error(await apiError(res));
       if (!res.body) throw new Error("no stream");
       const reader = res.body.getReader();
       const dec = new TextDecoder();

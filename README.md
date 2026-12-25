@@ -102,6 +102,11 @@ GET  /runs/stats     ?since=&until=&kind=&model_id=   → aggregated token, cost
 GET  /runs/detail    ?id=<run_id>                     → run metadata + ordered LLM/tool steps
 ```
 
+`steward serve` has no login: anyone who can reach it can use it. To put the page and
+API behind your own, embed it with `Agent.WebHandler` and tell it who is asking
+(`WebOptions.User`). Each user's chats are then their own, and paths on the server
+and `/runs` are off.
+
 Multi-turn history is keyed by `session_id` and persisted by agent-go's session
 store (at `STEWARD_DB_PATH`), so conversations survive across requests and restarts.
 
