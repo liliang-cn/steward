@@ -4,6 +4,7 @@
 package knowledge
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -934,6 +936,8 @@ type GraphViewEdge struct {
 type GraphView struct {
 	Nodes []GraphViewNode `json:"nodes"`
 	Edges []GraphViewEdge `json:"edges"`
+	// Total is how many nodes the whole graph has, when Nodes is a part of it.
+	Total int `json:"total,omitempty"`
 }
 
 const graphViewMaxNodes = 60
@@ -973,11 +977,21 @@ func (s *Store) exploreEdgeTypes() []string {
 // picture that uses none of them. Edges still go through SQL — there is no
 // library read for "every edge", and inventing one for a view is more than the
 // view is worth.
-func (s *Store) AllGraph(ctx context.Context) (*GraphView, error) {
+//
+// A limit above 0 returns only that many nodes, the best-connected ones, and leaves
+// out the passages of text the others were found in: a graph of thousands is more
+// than a browser can lay out, or a person can read.
+func (s *Store) AllGraph(ctx context.Context, limit int) (*GraphView, error) {
 	gv := &GraphView{}
 	nodes, err := s.db.Graph().ListNodes(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+	if limit > 0 && len(nodes) > limit {
+		gv.Total = len(nodes)
+		if nodes, err = s.bestConnected(ctx, nodes, limit); err != nil {
+			return nil, err
+		}
 	}
 	have := make(map[string]struct{}, len(nodes))
 	for _, node := range nodes {
@@ -1014,6 +1028,32 @@ func (s *Store) AllGraph(ctx context.Context) (*GraphView, error) {
 		gv.Edges = append(gv.Edges, GraphViewEdge{Source: from, Target: to, Type: etype})
 	}
 	return gv, erows.Err()
+}
+
+func (s *Store) bestConnected(ctx context.Context, nodes []*graph.GraphNode, limit int) ([]*graph.GraphNode, error) {
+	rows, err := s.db.SQL().QueryContext(ctx, `SELECT id, COUNT(*) FROM
+		(SELECT from_node_id AS id FROM graph_edges UNION ALL SELECT to_node_id FROM graph_edges) GROUP BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("count edges: %w", err)
+	}
+	defer rows.Close()
+	degree := map[string]int{}
+	for rows.Next() {
+		var id string
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, err
+		}
+		degree[id] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	nodes = slices.DeleteFunc(nodes, func(n *graph.GraphNode) bool { return n == nil || n.NodeType == "chunk" })
+	slices.SortFunc(nodes, func(a, b *graph.GraphNode) int {
+		return cmp.Or(cmp.Compare(degree[b.ID], degree[a.ID]), cmp.Compare(a.ID, b.ID))
+	})
+	return nodes[:min(limit, len(nodes))], nil
 }
 
 // minSeedLabel is the shortest node label worth matching in chunk text. Two

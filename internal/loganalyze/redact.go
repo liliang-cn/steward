@@ -2,8 +2,10 @@ package loganalyze
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -96,8 +98,16 @@ type Aliases struct {
 	byReal map[string]string
 	byName map[string]string
 	count  map[string]int
-	hosts  *regexp.Regexp // every learned host name; nil when there are none
+	names  map[string]bool // every learned host name
+	hosts  *regexp.Regexp  // matches them; nil when there are none
 }
+
+func newAliases() *Aliases {
+	return &Aliases{byReal: map[string]string{}, byName: map[string]string{}, count: map[string]int{}, names: map[string]bool{}}
+}
+
+const aliasNote = "Names like anon-host-1 or anon-ip-1 stand for real hosts and addresses; the same " +
+	"placeholder is always the same one. Use them unchanged in your answer."
 
 func (a *Aliases) of(kind, real string) string {
 	if p, ok := a.byReal[real]; ok {
@@ -119,11 +129,9 @@ func (a *Aliases) Restore(s string) string {
 	})
 }
 
-// learn collects the host names in the given texts, longest first so that a
-// name containing another is replaced whole.
+// learn adds the host names in the given texts, longest first so that a name
+// containing another is replaced whole.
 func (a *Aliases) learn(texts []string, patterns []*regexp.Regexp) {
-	seen := map[string]bool{}
-	var names []string
 	for _, t := range texts {
 		for _, re := range patterns {
 			for _, m := range re.FindAllStringSubmatch(t, -1) {
@@ -131,17 +139,17 @@ func (a *Aliases) learn(texts []string, patterns []*regexp.Regexp) {
 					continue
 				}
 				n := m[1]
-				if len(n) < 2 || seen[n] || notHosts[strings.ToLower(n)] || !strings.ContainsAny(strings.ToLower(n), "abcdefghijklmnopqrstuvwxyz") {
+				if len(n) < 2 || notHosts[strings.ToLower(n)] || !strings.ContainsAny(strings.ToLower(n), "abcdefghijklmnopqrstuvwxyz") {
 					continue
 				}
-				seen[n] = true
-				names = append(names, n)
+				a.names[n] = true
 			}
 		}
 	}
-	if len(names) == 0 {
+	if len(a.names) == 0 {
 		return
 	}
+	names := slices.Sorted(maps.Keys(a.names))
 	sort.SliceStable(names, func(i, j int) bool { return len(names[i]) > len(names[j]) })
 	for i, n := range names {
 		names[i] = regexp.QuoteMeta(n)
@@ -210,7 +218,16 @@ func replaceDelimited(s string, re *regexp.Regexp, fn func(string) string) strin
 // A name is hidden only if some pattern recognizes it somewhere in the report;
 // resource, volume and customer names inside messages are not detected.
 func (r *Report) ForModel(n int, domainHosts []*regexp.Regexp) (string, *Aliases) {
-	a := &Aliases{byReal: map[string]string{}, byName: map[string]string{}, count: map[string]int{}}
+	a := newAliases()
+	brief := r.brief(a, n, domainHosts)
+	if len(a.byName) > 0 {
+		brief = aliasNote + "\n\n" + brief
+	}
+	return brief, a
+}
+
+// brief is Brief with names hidden behind a.
+func (r *Report) brief(a *Aliases, n int, domainHosts []*regexp.Regexp) string {
 	var texts []string
 	for _, g := range r.Groups {
 		texts = append(texts, g.Sample.Message)
@@ -237,10 +254,5 @@ func (r *Report) ForModel(n int, domainHosts []*regexp.Regexp) (string, *Aliases
 		}
 		masked.Groups[i] = g
 	}
-	brief := masked.Brief(n)
-	if len(a.byName) > 0 {
-		brief = "Names like anon-host-1 or anon-ip-1 stand for real hosts and addresses; the same " +
-			"placeholder is always the same one. Use them unchanged in your answer.\n\n" + brief
-	}
-	return brief, a
+	return masked.Brief(n)
 }

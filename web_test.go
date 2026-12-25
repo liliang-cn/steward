@@ -66,6 +66,9 @@ func TestWebHandlerIsClosed(t *testing.T) {
 			t.Errorf("%s without a user: %d", p, code)
 		}
 	}
+	if code, body := do("GET", "/widget.js", "", "", ""); code != 200 || !strings.Contains(body, "iframe") {
+		t.Errorf("the widget: %d %s", code, body)
+	}
 	if code, body := do("POST", "/api/analyze-log", "ann", "application/json", `{"path":"/etc/hosts"}`); code != http.StatusBadRequest {
 		t.Errorf("a path on the server was read: %d %s", code, body)
 	}

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,8 +41,10 @@ type Server struct {
 	dom        *domain.Domain
 	convMemory bool // cross-session conversation memory on /chat
 	opts       Options
-	limiter    *ipLimiter // rate limit on LLM endpoints
-	mu         sync.Mutex // serializes LLM agent runs (one ReAct loop at a time)
+	limiter    *ipLimiter    // rate limit on LLM endpoints
+	analyzing  chan struct{} // slots for log analysis
+	chats      attached      // what was attached to recent chats
+	mu         sync.Mutex    // serializes LLM agent runs (one ReAct loop at a time)
 }
 
 // Options is what a Server allows and to whom. The zero value is the closed one.
@@ -63,11 +66,23 @@ type Options struct {
 	User func(*http.Request) string
 	// SignOut is where the web UI posts to sign out.
 	SignOut string
+	// HasLLM says whether an AI service is set up right now; nil means that it is
+	// whenever the server has a service.
+	HasLLM func() bool
+	// Title is the name on the page right now; nil means the domain's.
+	Title func() string
+	// Settings serves /settings, for those MayConfigure names.
+	Settings     http.Handler
+	MayConfigure func(*http.Request) bool
 }
 
 // New builds a Server. Pass svc=nil for a search-only (no-LLM) deployment.
 func New(svc *agent.Service, store *knowledge.Store, dom *domain.Domain, o Options) *Server {
-	return &Server{svc: svc, store: store, dom: dom, convMemory: o.ConvMemory, opts: o, limiter: newIPLimiter(o.RatePerMin)}
+	return &Server{svc: svc, store: store, dom: dom, convMemory: o.ConvMemory, opts: o, limiter: newIPLimiter(o.RatePerMin), analyzing: make(chan struct{}, 2)}
+}
+
+func (s *Server) hasLLM() bool {
+	return s.svc != nil && (s.opts.HasLLM == nil || s.opts.HasLLM())
 }
 
 func (s *Server) user(r *http.Request) string {
@@ -161,6 +176,9 @@ func (s *Server) Routes() http.Handler {
 	api.HandleFunc("/graph", s.handleGraph)              // subgraph seeded by ?q=
 	api.HandleFunc("/graph/expand", s.handleGraphExpand) // one-hop expand ?id=
 	api.HandleFunc("/analyze-log", s.limited(s.handleAnalyzeLog))
+	if s.opts.Settings != nil {
+		api.Handle("/settings", s.opts.Settings)
+	}
 	if s.opts.Runs {
 		api.HandleFunc("/runs", s.handleRuns)
 		api.HandleFunc("/runs/stats", s.handleRunsStats)
@@ -176,7 +194,8 @@ func (s *Server) Routes() http.Handler {
 		return logRequests(mux)
 	}
 	return logRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.user(r) == "" {
+		// Other pages load the widget before anyone signs in; it holds nothing.
+		if s.user(r) == "" && r.URL.Path != "/widget.js" {
 			writeErr(w, http.StatusUnauthorized, "sign in first")
 			return
 		}
@@ -204,15 +223,20 @@ func spaHandler(fsys fs.FS) http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	title := s.dom.Title
+	if s.opts.Title != nil {
+		title = s.opts.Title()
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status": "ok",
 		"domain": s.dom.Name,
-		"title":  s.dom.Title,
+		"title":  title,
 		"probes": len(s.dom.Probes),
-		"llm":    s.svc != nil,
+		"llm":    s.hasLLM(),
 		"user":   s.user(r),
 
 		"sign_out": s.opts.SignOut,
+		"settings": s.opts.MayConfigure != nil && s.opts.MayConfigure(r),
 	})
 }
 
@@ -225,7 +249,7 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "use POST")
 		return
 	}
-	if s.svc == nil {
+	if !s.hasLLM() {
 		writeErr(w, http.StatusServiceUnavailable, "no LLM configured: set STEWARD_LLM_API_KEY")
 		return
 	}
@@ -264,7 +288,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "use POST")
 		return
 	}
-	if s.svc == nil {
+	if !s.hasLLM() {
 		writeErr(w, http.StatusServiceUnavailable, "no LLM configured: set STEWARD_LLM_API_KEY")
 		return
 	}
@@ -368,12 +392,28 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "use POST")
 		return
 	}
-	if s.svc == nil {
+	if !s.hasLLM() {
 		writeErr(w, http.StatusServiceUnavailable, "no LLM configured: set STEWARD_LLM_API_KEY")
 		return
 	}
 	var body aiChatBody
-	if !readJSON(w, r, &body) {
+	var files []upload
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		var code int
+		var err error
+		files, code, err = s.readAttachments(w, r)
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		body.Message, body.SessionID = r.FormValue("message"), r.FormValue("session_id")
+		if strings.TrimSpace(body.Message) == "" && len(files) > 0 {
+			body.Message = "What does the attachment show, and what should I do about it?"
+		}
+	} else if !readJSON(w, r, &body) {
 		return
 	}
 	userMsg := strings.TrimSpace(body.Message)
@@ -400,7 +440,12 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	message, recalled := s.augmentWithRecall(r.Context(), userMsg)
+	at, code, err := s.attach(r.Context(), own, userMsg, files)
+	if err != nil {
+		writeErr(w, code, err.Error())
+		return
+	}
+	message, recalled := s.augmentWithRecall(r.Context(), at.message)
 	// NDJSON event stream: one JSON object per line. Frame types:
 	//   {"t":"tool","name":..,"args":{..}}   agent invoked a tool
 	//   {"t":"tool_result","name":..}         that tool returned
@@ -422,7 +467,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	// chunks so the client still sees a progressive reveal.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	events, err := s.svc.RunStreamWithOptions(agents.WithKnowledgeSession(r.Context(), own), message, agent.WithSessionID(own))
+	events, err := s.svc.RunStreamWithOptions(agents.WithKnowledgeSession(r.Context(), own), message, agent.WithSessionID(own), agent.WithInputParts(at.images...))
 	if err != nil {
 		frame(map[string]any{"t": "error", "d": err.Error()})
 		frame(map[string]any{"t": "done"})
@@ -432,21 +477,25 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	var full, final string
 	var sources []string
 	seenSrc := map[string]bool{}
+	names := at.names.Restorer() // the answer speaks of placeholders
+	show := func(d string) {
+		if d != "" {
+			streamed = true
+			full += d
+			frame(map[string]any{"t": "text", "d": d})
+		}
+	}
 	for ev := range events {
 		switch ev.Type {
 		case agent.EventTypePartial:
-			if ev.Content != "" {
-				streamed = true
-				full += ev.Content
-				frame(map[string]any{"t": "text", "d": ev.Content})
-			}
+			show(names.Add(ev.Content))
 		case agent.EventTypeToolCall:
 			// task_complete is the internal answer-delivery sentinel (its args carry
 			// the whole answer); don't surface it as a tool.
 			if ev.ToolName == "task_complete" {
 				continue
 			}
-			frame(map[string]any{"t": "tool", "name": ev.ToolName, "args": ev.ToolArgs})
+			frame(map[string]any{"t": "tool", "name": ev.ToolName, "args": restoreArgs(at.names, ev.ToolArgs)})
 		case agent.EventTypeToolResult:
 			if ev.ToolName == "task_complete" {
 				continue
@@ -456,9 +505,12 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			}
 			frame(map[string]any{"t": "tool_result", "name": ev.ToolName})
 		case agent.EventTypeComplete:
-			final = ev.Content
+			final = at.names.Restore(ev.Content)
 		case agent.EventTypeTombstone:
 			// The draft on screen was turned down and is being written again.
+			if ev.DebugType == agent.TombstoneRetry {
+				names.Flush()
+			}
 			if ev.DebugType == agent.TombstoneRetry && streamed {
 				streamed, full = false, ""
 				frame(map[string]any{"t": "reset"})
@@ -475,6 +527,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			frame(map[string]any{"t": "error", "d": ev.Content})
 		}
 	}
+	show(names.Flush())
 	// The authoritative answer is the EventTypeComplete payload. When the model
 	// streamed only a preamble ("Let me check…") as partials and then delivered the
 	// real answer via task_complete, `final` holds it and the streamed text doesn't
@@ -529,7 +582,7 @@ func chunkText(s string, n int) []string {
 // Each token is one `data:` event; a final `event: done` closes the stream.
 // Accepts the question via POST body {"question"} or ?q= for easy EventSource use.
 func (s *Server) handleAskStream(w http.ResponseWriter, r *http.Request) {
-	if s.svc == nil {
+	if !s.hasLLM() {
 		writeErr(w, http.StatusServiceUnavailable, "no LLM configured: set STEWARD_LLM_API_KEY")
 		return
 	}
@@ -677,7 +730,8 @@ func (s *Server) handleSearchGraph(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGraphAll(w http.ResponseWriter, r *http.Request) {
-	gv, err := s.store.AllGraph(r.Context())
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit")) // the best-connected ones; 0 = all
+	gv, err := s.store.AllGraph(r.Context(), limit)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "graph failed: "+err.Error())
 		return
@@ -717,6 +771,40 @@ func (s *Server) handleGraphExpand(w http.ResponseWriter, r *http.Request) {
 // "log" — a file/dir-archive .tar.gz/.tar.xz/.zip/.gz/.xz or a plain log) or a JSON body
 // {"path": "<server-side path>"}. With ?diagnose=true and an LLM configured, it
 // also returns a grounded AI root-cause.
+// analyzeTimeout bounds reading one upload; the AI diagnosis comes after it.
+const analyzeTimeout = 5 * time.Minute
+
+// analyze reads a log or an archive of logs. root is what it was unpacked to, until
+// cleanup is called. An error comes with the HTTP status for it.
+func (s *Server) analyze(ctx context.Context, path string) (rep *loganalyze.Report, root string, cleanup func(), code int, err error) {
+	// Each may take gigabytes of disk and memory for a while.
+	select {
+	case s.analyzing <- struct{}{}:
+		defer func() { <-s.analyzing }()
+	case <-ctx.Done():
+		return nil, "", nil, http.StatusRequestTimeout, ctx.Err()
+	}
+	root, cleanup, err = loganalyze.Resolve(path)
+	if errors.Is(err, loganalyze.ErrTooLarge) {
+		return nil, "", nil, http.StatusRequestEntityTooLarge, err
+	}
+	if err != nil {
+		return nil, "", nil, http.StatusBadRequest, fmt.Errorf("resolve: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, analyzeTimeout)
+	defer cancel()
+	rep, err = loganalyze.AnalyzeContext(ctx, root, s.dom.ErrorPatterns, s.dom.SecretPatterns...)
+	if errors.Is(err, context.DeadlineExceeded) {
+		cleanup()
+		return nil, "", nil, http.StatusRequestEntityTooLarge, errors.New("reading the logs takes too long; take only the ones that matter")
+	}
+	if err != nil {
+		cleanup()
+		return nil, "", nil, http.StatusBadGateway, fmt.Errorf("analyze: %w", err)
+	}
+	return rep, root, cleanup, http.StatusOK, nil
+}
+
 func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "use POST")
@@ -736,18 +824,12 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cleanup()
 
-	root, rcleanup, err := loganalyze.Resolve(path)
+	rep, _, rcleanup, code, err := s.analyze(r.Context(), path)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "resolve: "+err.Error())
+		writeErr(w, code, err.Error())
 		return
 	}
-	defer rcleanup()
-
-	rep, err := loganalyze.Analyze(root, s.dom.ErrorPatterns, s.dom.SecretPatterns...)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "analyze: "+err.Error())
-		return
-	}
+	rcleanup()
 	resp := map[string]interface{}{
 		"files_scanned": rep.FilesScanned,
 		"files_total":   rep.FilesTotal,
@@ -755,7 +837,7 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 		"groups":        rep.Groups,
 	}
 
-	if r.URL.Query().Get("diagnose") == "true" && s.svc != nil && len(rep.Groups) > 0 {
+	if r.URL.Query().Get("diagnose") == "true" && s.hasLLM() && len(rep.Groups) > 0 {
 		s.mu.Lock()
 		answer, derr := rep.Diagnose(r.Context(), s.dom.HostPatterns, func(ctx context.Context, prompt string) (string, error) {
 			res, err := s.svc.Run(agents.WithKnowledgeSession(ctx, ""), prompt,
