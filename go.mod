@@ -7,6 +7,7 @@ require (
 	github.com/liliang-cn/agent-go/v3 v3.90.0
 	github.com/liliang-cn/alchemy v0.10.1
 	github.com/liliang-cn/cortexdb/v2 v2.186.0
+	github.com/ulikunitz/xz v0.5.18
 	gopkg.in/yaml.v3 v3.0.1
 )
 

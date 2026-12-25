@@ -1,5 +1,5 @@
 // Package loganalyze is a product-agnostic log triage engine. It accepts a single
-// log file, a directory, or an archive (.tar.gz/.tgz/.tar/.zip/.gz), walks every
+// log file, a directory, or an archive (.tar.gz/.tgz/.tar.xz/.txz/.tar/.zip/.gz/.xz), walks every
 // text file inside, and extracts error/warning findings using (a) universal log
 // severity signals and (b) the active domain's error_patterns (from domain.toml).
 // Findings are normalized into signatures and aggregated so the noisy bundle
@@ -22,6 +22,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/ulikunitz/xz"
 
 	"github.com/liliang-cn/steward/internal/textcut"
 )
@@ -66,7 +68,7 @@ const (
 var skipExt = map[string]bool{
 	".db": true, ".mv.db": true, ".sqlite": true, ".png": true, ".jpg": true,
 	".jpeg": true, ".gif": true, ".pdf": true, ".zip": true, ".gz": true,
-	".bz2": true, ".xz": true, ".tar": true, ".tgz": true, ".so": true,
+	".bz2": true, ".xz": true, ".tar": true, ".tgz": true, ".txz": true, ".so": true,
 	".o": true, ".a": true, ".class": true, ".jar": true, ".bin": true,
 	".img": true, ".iso": true, ".pyc": true, ".woff": true, ".woff2": true,
 	".ico": true, ".svg": true,
@@ -121,6 +123,7 @@ func Resolve(path string) (root string, cleanup func(), error error) {
 	lower := strings.ToLower(path)
 	switch {
 	case strings.HasSuffix(lower, ".tar.gz"), strings.HasSuffix(lower, ".tgz"),
+		strings.HasSuffix(lower, ".tar.xz"), strings.HasSuffix(lower, ".txz"),
 		strings.HasSuffix(lower, ".tar"):
 		dir, err := os.MkdirTemp("", "oss-log-*")
 		if err != nil {
@@ -141,13 +144,13 @@ func Resolve(path string) (root string, cleanup func(), error error) {
 			return "", noop, err
 		}
 		return dir, func() { os.RemoveAll(dir) }, nil
-	case strings.HasSuffix(lower, ".gz"):
+	case strings.HasSuffix(lower, ".gz"), strings.HasSuffix(lower, ".xz"):
 		dir, err := os.MkdirTemp("", "oss-log-*")
 		if err != nil {
 			return "", noop, err
 		}
-		out := filepath.Join(dir, strings.TrimSuffix(filepath.Base(path), ".gz"))
-		if err := gunzipTo(path, out); err != nil {
+		out := filepath.Join(dir, strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+		if err := decompressTo(path, out); err != nil {
 			os.RemoveAll(dir)
 			return "", noop, err
 		}
@@ -373,20 +376,27 @@ func looksTextual(path string, size int64) bool {
 	return !skipExt[ext]
 }
 
+// decompressor wraps f according to src's extension; a name with no compression
+// suffix is read as is.
+func decompressor(src string, f io.Reader) (io.Reader, error) {
+	switch strings.ToLower(filepath.Ext(src)) {
+	case ".gz", ".tgz":
+		return gzip.NewReader(f)
+	case ".xz", ".txz":
+		return xz.NewReader(bufio.NewReader(f))
+	}
+	return f, nil
+}
+
 func extractTar(src, dst string) error {
 	f, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	var r io.Reader = f
-	if strings.HasSuffix(strings.ToLower(src), ".gz") || strings.HasSuffix(strings.ToLower(src), ".tgz") {
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return err
-		}
-		defer gz.Close()
-		r = gz
+	r, err := decompressor(src, f)
+	if err != nil {
+		return err
 	}
 	tr := tar.NewReader(r)
 	for {
@@ -445,23 +455,22 @@ func writeMember(dst, name string, isDir bool, mode os.FileMode, r io.Reader) er
 	return err
 }
 
-func gunzipTo(src, dst string) error {
+func decompressTo(src, dst string) error {
 	f, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	r, err := decompressor(src, f)
 	if err != nil {
 		return err
 	}
-	defer gz.Close()
 	out, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
-	_, err = io.Copy(out, gz)
+	_, err = io.Copy(out, r)
 	return err
 }
 
@@ -470,6 +479,10 @@ func (r *Report) Render(n int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Scanned %d/%d files (%d skipped) — %d findings in %d distinct problems.\n",
 		r.FilesScanned, r.FilesTotal, r.FilesSkipped, r.Findings, len(r.Groups))
+	if r.FilesScanned == 0 {
+		b.WriteString("Nothing was checked: no readable text files found.\n")
+		return b.String()
+	}
 	if len(r.Groups) == 0 {
 		b.WriteString("No errors or warnings detected.\n")
 		return b.String()

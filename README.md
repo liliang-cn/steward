@@ -58,7 +58,7 @@ steward ask <question>       one-shot Q&A (ReAct: probes + knowledge_search)
 steward diagnose <symptom>   same loop, framed for troubleshooting
 steward chat                 multi-turn (history kept across turns)
 steward serve                start the HTTP API (STEWARD_HTTP_ADDR, default :7634)
-steward analyze-log <path>   triage a log file / dir / .tar.gz / .zip, + AI diagnosis
+steward analyze-log <path>   triage a log file / dir / .tar.gz / .tar.xz / .zip, + AI diagnosis
 steward ingest <dir>         ingest *.md docs
 steward ingest-cli [--repo R] <bin>   walk every subcommand's --help into a command reference AND a
                              graph (command → flag / argument / subcommand); with --repo, each

@@ -722,14 +722,14 @@ func runChat() {
 }
 
 // runAnalyzeLog is the standalone log-triage feature. It accepts any log file, a
-// directory, or an archive (.tar.gz/.tgz/.tar/.zip/.gz), runs a deterministic,
+// directory, or an archive (.tar.gz/.tgz/.tar.xz/.txz/.tar/.zip/.gz/.xz), runs a deterministic,
 // product-agnostic scan (universal severities + the domain's error_patterns), and
 // prints a ranked digest of distinct problems. If an LLM key is configured it then
 // asks the agent for a grounded root-cause + safe remediation (knowledge_search +
 // the red-line wall), using the distilled findings as evidence.
 func runAnalyzeLog(path string) {
 	if strings.TrimSpace(path) == "" {
-		fail("usage: steward analyze-log <log-file|dir|.tar.gz|.zip>")
+		fail("usage: steward analyze-log <log-file|dir|.tar.gz|.tar.xz|.zip>")
 	}
 	cfg := config.Load()
 	dom := loadDomain(cfg)
@@ -1018,7 +1018,7 @@ usage:
   steward diagnose <symptom>  troubleshoot a cluster symptom
   steward chat                multi-turn conversation (history kept; ReAct tools)
   steward serve               start the HTTP API (STEWARD_HTTP_ADDR, default :7634)
-  steward analyze-log <path>  triage a log file / dir / .tar.gz / .zip, then AI diagnosis
+  steward analyze-log <path>  triage a log file / dir / .tar.gz / .tar.xz / .zip, then AI diagnosis
   steward ingest <dir>        ingest *.md docs from a directory
   steward ingest-repo <url>   one-liner: clone → understand → import (auto-salvages a stall)
   steward purge <document-id> | --prefix <p>   remove a source's chunks and graph nodes

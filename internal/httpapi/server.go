@@ -618,7 +618,7 @@ func (s *Server) handleGraphExpand(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAnalyzeLog triages a log. It accepts either a multipart upload (field
-// "log" — a file/dir-archive .tar.gz/.zip/.gz or a plain log) or a JSON body
+// "log" — a file/dir-archive .tar.gz/.tar.xz/.zip/.gz/.xz or a plain log) or a JSON body
 // {"path": "<server-side path>"}. With ?diagnose=true and an LLM configured, it
 // also returns a grounded AI root-cause.
 func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
@@ -712,11 +712,14 @@ func (s *Server) resolveLogInput(r *http.Request) (string, func(), error) {
 	return body.Path, noop, nil
 }
 
-// ext returns the archive-relevant extension of a filename (handles .tar.gz).
+// ext returns the archive-relevant extension of a filename (handles .tar.gz and .tar.xz).
 func ext(name string) string {
 	lower := strings.ToLower(name)
 	if strings.HasSuffix(lower, ".tar.gz") {
 		return ".tar.gz"
+	}
+	if strings.HasSuffix(lower, ".tar.xz") {
+		return ".tar.xz"
 	}
 	return filepath.Ext(name)
 }
