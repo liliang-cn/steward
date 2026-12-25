@@ -190,7 +190,9 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, "ask failed: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"answer": res.Text()})
+	answer := res.Text()
+	answer += agents.CommandNote(r.Context(), s.store, answer)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"answer": answer})
 }
 
 type chatRequest struct {
@@ -250,6 +252,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	answer := res.Text()
+	answer += agents.CommandNote(r.Context(), s.store, answer)
 
 	// Persist this turn into the shared conversation memory (best-effort).
 	if s.convMemory {
@@ -397,7 +400,16 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			frame(map[string]any{"t": "tool_result", "name": ev.ToolName})
 		case agent.EventTypeComplete:
 			final = ev.Content
+		case agent.EventTypeTombstone:
+			// The draft on screen was turned down and is being written again.
+			if ev.DebugType == agent.TombstoneRetry && streamed {
+				streamed, full = false, ""
+				frame(map[string]any{"t": "reset"})
+			}
 		case agent.EventTypeError:
+			if ev.DebugType == "lint_retry" { // the answer is being corrected, not failing
+				continue
+			}
 			// Swallow internal, non-fatal infra hiccups (e.g. history compaction)
 			// so they don't pollute the answer.
 			if strings.Contains(ev.Content, "compaction") {
@@ -428,6 +440,12 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			frame(map[string]any{"t": "text", "d": ch})
 		}
 		full += foot
+	}
+	if note := agents.CommandNote(r.Context(), s.store, full); note != "" {
+		for _, ch := range chunkText(note, 24) {
+			frame(map[string]any{"t": "text", "d": ch})
+		}
+		full += note
 	}
 	frame(map[string]any{"t": "done"})
 	if s.convMemory && full != "" {
@@ -503,22 +521,39 @@ func (s *Server) handleAskStream(w http.ResponseWriter, r *http.Request) {
 	// fall back to the final completion content so the answer is never lost.
 	var streamed bool
 	var final string
+	var shown strings.Builder
 	for ev := range events {
 		switch ev.Type {
 		case agent.EventTypePartial:
 			if ev.Content != "" {
 				streamed = true
+				shown.WriteString(ev.Content)
 				sendData(ev.Content)
+			}
+		case agent.EventTypeTombstone:
+			// The draft on screen was turned down and is being written again.
+			if ev.DebugType == agent.TombstoneRetry && streamed {
+				streamed = false
+				shown.Reset()
+				fmt.Fprint(w, "event: reset\ndata: \n\n")
+				flusher.Flush()
 			}
 		case agent.EventTypeComplete:
 			final = ev.Content
 		case agent.EventTypeError:
+			if ev.DebugType == "lint_retry" { // the answer is being corrected, not failing
+				continue
+			}
 			fmt.Fprintf(w, "event: error\ndata: %s\n\n", ev.Content)
 			flusher.Flush()
 		}
 	}
 	if !streamed && final != "" {
+		shown.WriteString(final)
 		sendData(final)
+	}
+	if note := agents.CommandNote(r.Context(), s.store, shown.String()); note != "" {
+		sendData(note)
 	}
 	fmt.Fprint(w, "event: done\ndata: \n\n")
 	flusher.Flush()
@@ -660,7 +695,8 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return "", err
 			}
-			return res.Text(), nil
+			answer := res.Text()
+			return answer + agents.CommandNote(ctx, s.store, answer), nil
 		})
 		s.mu.Unlock()
 		if derr != nil {

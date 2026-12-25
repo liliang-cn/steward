@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/liliang-cn/steward/internal/knowledge"
@@ -103,6 +104,14 @@ func Build(bin string, cmds []Command) *Plan {
 		if c.Usage != "" {
 			meta["usage"] = c.Usage
 		}
+		if len(c.Subcommands) > 0 {
+			meta["subcommands"] = strings.Join(c.Subcommands, ",")
+		}
+		if n := len(c.Path); n > 0 {
+			if a := byPath[strings.Join(c.Path[:n-1], " ")].SubAliases[c.Path[n-1]]; len(a) > 0 {
+				meta["aliases"] = strings.Join(a, ",")
+			}
+		}
 		p.Entities = append(p.Entities, knowledge.GraphEntity{
 			ID: id, Name: name, Type: CommandType, Description: commandSummary(name, c),
 			Metadata: meta, ChunkIDs: []string{id},
@@ -122,7 +131,7 @@ func Build(bin string, cmds []Command) *Plan {
 			p.Embed[fid] = flagText(name, f)
 			fm := map[string]string{"cli": bin, "command": name, "flag": f.Name()}
 			for k, v := range map[string]string{"short": f.Short, "long": f.Long, "value": f.Value, "default": f.Default,
-				"possible_values": strings.Join(f.Possible, ",")} {
+				"possible_values": strings.Join(f.Possible, ","), "aliases": strings.Join(f.Aliases, ",")} {
 				if v != "" {
 					fm[k] = v
 				}
@@ -138,11 +147,11 @@ func Build(bin string, cmds []Command) *Plan {
 				Metadata: map[string]string{"cli": bin}})
 		}
 
-		for _, a := range c.Args {
+		for i, a := range c.Args {
 			aid := id + ":" + a.Name
 			text := argText(name, a)
 			p.Embed[aid] = text
-			am := map[string]string{"cli": bin, "command": name, "argument": a.Name}
+			am := map[string]string{"cli": bin, "command": name, "argument": a.Name, "position": strconv.Itoa(i)}
 			if a.Variadic {
 				am["variadic"] = "true"
 			}

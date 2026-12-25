@@ -18,6 +18,11 @@ import (
 // fakeProvider is an OpenAI-compatible endpoint that records what it is sent
 // and answers every chat with reply.
 func fakeProvider(t *testing.T, reply string) (url string, sent func() string) {
+	return fakeProviderFunc(t, func(string) string { return reply })
+}
+
+// fakeProviderFunc is fakeProvider with a reply that depends on the request.
+func fakeProviderFunc(t *testing.T, reply func(request string) string) (url string, sent func() string) {
 	t.Helper()
 	var mu sync.Mutex
 	var log strings.Builder
@@ -42,7 +47,7 @@ func fakeProvider(t *testing.T, reply string) (url string, sent func() string) {
 		}
 		var req struct{ Stream bool }
 		_ = json.Unmarshal(body, &req)
-		msg := map[string]any{"role": "assistant", "content": reply}
+		msg := map[string]any{"role": "assistant", "content": reply(string(body))}
 		if !req.Stream {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": "1", "object": "chat.completion", "model": "fake",
