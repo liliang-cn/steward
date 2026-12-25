@@ -52,7 +52,12 @@ type Extractor struct {
 // ErrUnreadable is a reply that is not the JSON that was asked for.
 var ErrUnreadable = errors.New("unreadable reply")
 
-const maxReplyTokens = 1500
+const (
+	maxReplyTokens = 1500
+	// retryTokens is for the second try: most replies that cannot be read were
+	// cut off, by a chunk dense with names or a model that thinks first.
+	retryTokens = 4 * maxReplyTokens
+)
 
 // WithModel says which model llm is — its name, address and settings — so
 // that answers from another one are not taken for this one's.
@@ -65,7 +70,7 @@ func (e *Extractor) WithCache(c *Cache) *Extractor { e.cache = c; return e }
 // chunk, and who is asked.
 func (e *Extractor) key(prompt string) string {
 	h := sha256.New()
-	for _, part := range []string{"1", e.model, strconv.Itoa(maxReplyTokens), prompt} {
+	for _, part := range []string{"1", e.model, strconv.Itoa(maxReplyTokens), strconv.Itoa(retryTokens), prompt} {
 		fmt.Fprintf(h, "%d:%s", len(part), part)
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -90,18 +95,22 @@ func (e *Extractor) Extract(ctx context.Context, chunk string) (*Triples, error)
 			return t, nil
 		}
 	}
-	out, err := e.llm.Generate(ctx, prompt, &agdomain.GenerationOptions{
-		Temperature: 0,
-		MaxTokens:   maxReplyTokens,
-	})
-	if err != nil {
-		return nil, err
+	t, err := e.ask(ctx, prompt, maxReplyTokens)
+	if errors.Is(err, ErrUnreadable) {
+		t, err = e.ask(ctx, prompt, retryTokens)
 	}
-	t, err := parse(out)
 	if err == nil && e.cache != nil {
 		e.cache.put(ctx, key, t)
 	}
 	return t, err
+}
+
+func (e *Extractor) ask(ctx context.Context, prompt string, maxTokens int) (*Triples, error) {
+	out, err := e.llm.Generate(ctx, prompt, &agdomain.GenerationOptions{Temperature: 0, MaxTokens: maxTokens})
+	if err != nil {
+		return nil, err
+	}
+	return parse(out)
 }
 
 // warnIfUnconstrained says once, at the start of an ingest, that the domain

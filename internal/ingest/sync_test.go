@@ -10,6 +10,7 @@ import (
 
 	"github.com/liliang-cn/cortexdb/v2/pkg/cortexdb"
 
+	"github.com/liliang-cn/steward/internal/domain"
 	"github.com/liliang-cn/steward/internal/knowledge"
 )
 
@@ -208,5 +209,38 @@ func TestSyncRefusesWhatWouldLoseDocuments(t *testing.T) {
 	}
 	if !f.found("Quorum") {
 		t.Error("a dry run removed a document")
+	}
+}
+
+func TestRefreshKeepsTheGraphWhenTheModelIsDown(t *testing.T) {
+	ctx, f, dom := context.Background(), newSync(t), &domain.Domain{}
+	f.write("a.md", "Quorum text")
+	f.write("b.md", "Evacuate text")
+	if _, err := Repo(ctx, f.store, f.dir, "docs", dom, f.ex); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.IngestSemantic(ctx, "docs2/c.md", "c", "Incident text", nil); err != nil {
+		t.Fatal(err)
+	}
+	before := f.nodes()
+	f.ex.down = true
+	if _, removed, err := Refresh(ctx, f.store, f.dir, "docs", dom, f.ex); err != nil || removed != 0 {
+		t.Fatalf("removed %d, %v", removed, err)
+	}
+	if got := f.nodes(); got != before {
+		t.Errorf("%d nodes, had %d", got, before)
+	}
+	f.ex.down = false
+	if err := os.Remove(filepath.Join(f.dir, "a.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, removed, err := Refresh(ctx, f.store, f.dir, "docs", dom, f.ex); err != nil || removed != 1 {
+		t.Fatalf("removed %d, %v", removed, err)
+	}
+	if f.found("Quorum") || !f.found("Evacuate") || !f.found("Incident") {
+		t.Error("wrong documents left")
+	}
+	if _, _, err := Refresh(ctx, f.store, filepath.Join(f.dir, "missing"), "docs", dom, f.ex); err == nil || !f.found("Evacuate") {
+		t.Errorf("a missing directory emptied the source: %v", err)
 	}
 }

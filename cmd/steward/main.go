@@ -612,19 +612,14 @@ func runRefresh(arg string) {
 		return
 	}
 
-	// text source: purge by document_id prefix "<name>/", then re-ingest
-	embN, _, e := store.PurgeSource(ctx, name+"/", true)
-	if e != nil {
-		fail("purge %s: %v", name, e)
-	}
-	fmt.Printf("[purge] %s/* — removed %d chunks\n", name, embN)
+	// text source: replace each document, then remove the deleted ones
 	dom := loadDomain(cfg)
 	ex := buildExtractor(cfg, dom)
-	st, e := ingest.Repo(ctx, store, dir, name, dom, ex)
+	st, removed, e := ingest.Refresh(ctx, store, dir, name, dom, ex)
 	if e != nil {
-		fail("ingest repo: %v", e)
+		fail("refresh %s: %v", name, e)
 	}
-	fmt.Printf("[reingest] %s — %d docs, %d code files, %d error strings\n", name, st.DocFiles, st.CodeFiles, st.ErrorStrings)
+	fmt.Printf("[reingest] %s — %d docs, %d code files, %d error strings, %d removed\n", name, st.DocFiles, st.CodeFiles, st.ErrorStrings, removed)
 	failOnLostGraphs()
 }
 

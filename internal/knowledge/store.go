@@ -1585,8 +1585,8 @@ func (p perChunk) ExtractDocument(ctx context.Context, docID string, chunks []Ch
 	wg.Wait()
 	// Every chunk failing is the extractor failing. Some calls failing is a
 	// graph with holes that asking again fills. A reply that cannot be read is
-	// the chunk being odd: asking again gives the same reply, so it is a note
-	// and does not keep the rest of the document from being finished.
+	// the chunk being odd: the extractor has asked twice already, so it is a
+	// note and does not keep the rest of the document from being finished.
 	if failed+unreadable == len(chunks) {
 		if err := cmp.Or(firstErr, firstUnreadable); err != nil {
 			return nil, err

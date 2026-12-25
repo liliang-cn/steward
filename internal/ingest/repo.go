@@ -62,7 +62,44 @@ const maxFileBytes = 512 * 1024 // skip very large files
 // Repo ingests a local repository directory into the store, using the domain's
 // error-string patterns for code and (when ex != nil) the LLM ontology extractor.
 func Repo(ctx context.Context, store *knowledge.Store, root, repoName string, dom *domain.Domain, ex knowledge.DocumentExtractor) (Stats, error) {
+	st, _, err := repo(ctx, store, root, repoName, dom, ex)
+	return st, err
+}
+
+// Refresh is Repo for a directory already in the base: it also removes the
+// documents that are no longer in it, and returns how many. They go last, and
+// each other document is replaced in place, so a model or an embedder that is
+// down leaves what was there instead of a hole.
+func Refresh(ctx context.Context, store *knowledge.Store, root, repoName string, dom *domain.Domain, ex knowledge.DocumentExtractor) (Stats, int, error) {
+	st, ids, err := repo(ctx, store, root, repoName, dom, ex)
+	if err != nil {
+		return st, 0, err
+	}
+	// Far likelier a wrong path than a source with nothing left in it.
+	if len(ids) == 0 {
+		return st, 0, fmt.Errorf("nothing to ingest in %s; to remove a source use purge", root)
+	}
+	inv, err := store.Inventory(ctx)
+	if err != nil {
+		return st, 0, err
+	}
+	removed := 0
+	for _, src := range inv.Sources {
+		if ids[src.DocumentID] || !strings.HasPrefix(src.DocumentID, repoName+"/") {
+			continue
+		}
+		if _, _, err := store.PurgeSource(ctx, src.DocumentID, false); err != nil {
+			return st, removed, fmt.Errorf("remove %s: %w", src.DocumentID, err)
+		}
+		removed++
+	}
+	return st, removed, nil
+}
+
+// repo is Repo, and the ids of the documents it ingested.
+func repo(ctx context.Context, store *knowledge.Store, root, repoName string, dom *domain.Domain, ex knowledge.DocumentExtractor) (Stats, map[string]bool, error) {
 	var st Stats
+	ids := map[string]bool{}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // skip unreadable entries
@@ -100,6 +137,7 @@ func Repo(ctx context.Context, store *knowledge.Store, root, repoName string, do
 			if e := store.IngestSemantic(ctx, id, repoName+": "+rel, string(b), ex); e != nil {
 				return fmt.Errorf("ingest doc %s: %w", rel, e)
 			}
+			ids[id] = true
 			st.DocFiles++
 			return nil
 		}
@@ -121,11 +159,12 @@ func Repo(ctx context.Context, store *knowledge.Store, root, repoName string, do
 			if e := store.IngestSemantic(ctx, docID, title, content, ex); e != nil {
 				return fmt.Errorf("ingest %s of %s: %w", g.Name, rel, e)
 			}
+			ids[docID] = true
 			st.ErrorStrings += len(vals)
 		}
 		return nil
 	})
-	return st, err
+	return st, ids, err
 }
 
 // extractMatches returns the de-duplicated group-1 captures in src, dropping

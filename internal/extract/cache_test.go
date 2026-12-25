@@ -73,9 +73,31 @@ func TestFailuresAreNotRemembered(t *testing.T) {
 		t.Fatalf("err = %v, want the model's own", err)
 	}
 	llm.err, llm.reply = nil, `{}`
-	if _, err := ex.Extract(context.Background(), "x"); err != nil || llm.calls != 3 {
+	if _, err := ex.Extract(context.Background(), "x"); err != nil || llm.calls != 4 { // two for the unreadable reply
 		t.Fatalf("err %v after %d calls", err, llm.calls)
 	}
+}
+
+// A reply cut off by the limit is asked for again with room to finish.
+func TestACutOffReplyIsAskedForAgain(t *testing.T) {
+	llm := &shortLLM{}
+	got, err := New(llm, &domain.Domain{}).Extract(context.Background(), "x")
+	if err != nil || len(got.Entities) != 1 || llm.calls != 2 {
+		t.Fatalf("got %+v, %v after %d calls", got, err, llm.calls)
+	}
+}
+
+type shortLLM struct {
+	agdomain.Generator
+	calls int
+}
+
+func (s *shortLLM) Generate(_ context.Context, _ string, o *agdomain.GenerationOptions) (string, error) {
+	s.calls++
+	if o.MaxTokens <= maxReplyTokens {
+		return `{"entities":[{"name":"r0","ty`, nil
+	}
+	return `{"entities":[{"name":"r0","type":"Resource"}]}`, nil
 }
 
 func TestABrokenCacheOnlyCostsCalls(t *testing.T) {
