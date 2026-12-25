@@ -129,6 +129,11 @@ func New(client api, cfg Config, dom *domain.Domain) (*Extractor, error) {
 	return &Extractor{api: client, token: cfg.Token, cfg: cfg, ontology: blob, OntologyID: id}, nil
 }
 
+// Fingerprint changes when the same text would be read differently.
+func (e *Extractor) Fingerprint() string {
+	return strings.Join([]string{"alchemy", e.OntologyID, e.cfg.LLM.BaseURL, e.cfg.LLM.Model}, "\x00")
+}
+
 // Close releases the connection, if Dial made one.
 func (e *Extractor) Close() error {
 	if e.conn == nil {

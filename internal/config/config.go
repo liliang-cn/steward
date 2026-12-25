@@ -50,6 +50,11 @@ type Config struct {
 	// built once and installed as a file. Comma-separated in the environment.
 	SharedKnowledgeDBPaths []string
 
+	// ExtractCachePath holds the model's answers about chunks already read, so
+	// that unchanged text is not paid for twice. Empty is extract-cache.db
+	// beside KnowledgeDBPath; "off" is none.
+	ExtractCachePath string
+
 	// Path to the active domain config (domain.toml). Each project supplies its own.
 	DomainFile string
 
@@ -66,6 +71,7 @@ type Config struct {
 //	STEWARD_EMB_BASE_URL / STEWARD_EMB_API_KEY / STEWARD_EMB_MODEL
 //	STEWARD_EMBEDDINGS (off = keyword search, no embedder)
 //	STEWARD_DB_PATH
+//	STEWARD_EXTRACT_CACHE (default extract-cache.db beside the knowledge base; off = none)
 //	STEWARD_ALCHEMY_ADDR / STEWARD_ALCHEMY_TOKEN / STEWARD_ALCHEMY_TLS
 func Load() Config {
 	llmBase := env("STEWARD_LLM_BASE_URL", "https://api.openai.com/v1")
@@ -86,6 +92,7 @@ func Load() Config {
 		KnowledgeDBPath:        env("STEWARD_KNOWLEDGE_DB_PATH", "./data/knowledge.db"),
 		EmbDim:                 envInt("STEWARD_EMB_DIM", 1536),
 		SharedKnowledgeDBPaths: splitList(Getenv("STEWARD_SHARED_KNOWLEDGE_DBS")),
+		ExtractCachePath:       Getenv("STEWARD_EXTRACT_CACHE"),
 		DomainFile:             env("STEWARD_DOMAIN_FILE", "./domain.toml"),
 		AlchemyAddr:            Getenv("STEWARD_ALCHEMY_ADDR"),
 		AlchemyToken:           Getenv("STEWARD_ALCHEMY_TOKEN"),

@@ -134,5 +134,5 @@ require (
 	modernc.org/libc v1.83.4 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.13.2 // indirect
-	modernc.org/sqlite v1.64.0 // indirect
+	modernc.org/sqlite v1.64.0
 )

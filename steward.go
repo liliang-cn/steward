@@ -511,13 +511,11 @@ func (a *Agent) IngestDir(ctx context.Context, dir string) (IngestStats, error) 
 	return ingest.Repo(ctx, a.store, dir, sourceName(dir), a.dom, a.extract)
 }
 
-// Refresh purges everything previously ingested from dir (by its source name) and
-// re-ingests it, so both updates and deletions take effect.
+// Refresh ingests dir again and removes the documents (by its source name) that
+// are no longer in it, so both updates and deletions take effect.
 func (a *Agent) Refresh(ctx context.Context, dir string) (IngestStats, error) {
-	if _, _, err := a.store.PurgeSource(ctx, sourceName(dir)+"/", true); err != nil {
-		return IngestStats{}, err
-	}
-	return ingest.Repo(ctx, a.store, dir, sourceName(dir), a.dom, a.extract)
+	st, _, err := ingest.Refresh(ctx, a.store, dir, sourceName(dir), a.dom, a.extract)
+	return st, err
 }
 
 // Inventory reports what the knowledge base holds: which documents were

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Two different things leave a customer's bundle, and they are treated differently.
@@ -95,6 +96,7 @@ var notHosts = map[string]bool{"localhost": true, "kernel": true, "unknown": tru
 
 // Aliases maps the placeholders a model was shown to what they stand for.
 type Aliases struct {
+	mu     sync.Mutex
 	byReal map[string]string
 	byName map[string]string
 	count  map[string]int
@@ -106,8 +108,10 @@ func newAliases() *Aliases {
 	return &Aliases{byReal: map[string]string{}, byName: map[string]string{}, count: map[string]int{}, names: map[string]bool{}}
 }
 
-const aliasNote = "Names like anon-host-1 or anon-ip-1 stand for real hosts and addresses; the same " +
-	"placeholder is always the same one. Use them unchanged in your answer."
+// AliasNote explains the placeholders to the model.
+const AliasNote = "Names like anon-host-1 or anon-ip-1 stand for real hosts and addresses; the same " +
+	"placeholder is always the same one. Use them unchanged in your answer, and write each one out in full, " +
+	"also in a list: never anon-host-1/2/3."
 
 func (a *Aliases) of(kind, real string) string {
 	if p, ok := a.byReal[real]; ok {
@@ -121,6 +125,8 @@ func (a *Aliases) of(kind, real string) string {
 
 // Restore replaces placeholders in s with the real names. Unknown ones stay.
 func (a *Aliases) Restore(s string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return reAlias.ReplaceAllStringFunc(s, func(p string) string {
 		if real, ok := a.byName[p]; ok {
 			return real
@@ -132,6 +138,8 @@ func (a *Aliases) Restore(s string) string {
 // learn adds the host names in the given texts, longest first so that a name
 // containing another is replaced whole.
 func (a *Aliases) learn(texts []string, patterns []*regexp.Regexp) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	for _, t := range texts {
 		for _, re := range patterns {
 			for _, m := range re.FindAllStringSubmatch(t, -1) {
@@ -158,6 +166,8 @@ func (a *Aliases) learn(texts []string, patterns []*regexp.Regexp) {
 }
 
 func (a *Aliases) hide(s string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	s = reMail.ReplaceAllStringFunc(s, func(m string) string {
 		if reUnit.MatchString(m) {
 			return m
@@ -221,7 +231,7 @@ func (r *Report) ForModel(n int, domainHosts []*regexp.Regexp) (string, *Aliases
 	a := newAliases()
 	brief := r.brief(a, n, domainHosts)
 	if len(a.byName) > 0 {
-		brief = aliasNote + "\n\n" + brief
+		brief = AliasNote + "\n\n" + brief
 	}
 	return brief, a
 }

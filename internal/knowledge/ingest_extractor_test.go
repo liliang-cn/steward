@@ -46,7 +46,7 @@ func TestIngestWritesTheGraphTheExtractorHandsBack(t *testing.T) {
 	}}
 	// The embedder at 127.0.0.1:1 refuses, so vectors fail and ingest stops
 	// before extraction: prove the seam with the graph path alone.
-	if err := s.writeDocumentGraph(context.Background(), "doc", ex.graph); err != nil {
+	if _, err := s.writeDocumentGraph(context.Background(), "doc", ex.graph); err != nil {
 		t.Fatalf("write graph: %v", err)
 	}
 
@@ -93,7 +93,7 @@ func TestAHeldDocumentIsSaidAndCountedAndNotWritten(t *testing.T) {
 		Held:     "held by alchemy job job-9: 1 conflict, first: nfs-gw.role (attribute)",
 		Entities: []cortexdb.ToolEntityInput{{Name: "nfs-gw", Type: "Gateway"}},
 	}
-	if err := s.writeDocumentGraph(context.Background(), "doc", dg); err != nil {
+	if _, err := s.writeDocumentGraph(context.Background(), "doc", dg); err != nil {
 		t.Fatalf("held is not an error: %v", err)
 	}
 	if IngestHeld() != before+1 {
@@ -120,7 +120,7 @@ func TestAnExtractorErrorIsCountedNotFatal(t *testing.T) {
 	ex := &stubExtractor{err: errors.New("alchemy: job failed: model said no")}
 	extractLogged.Store(false)
 	before, _ := IngestFailures()
-	if err := s.extractAndWrite(context.Background(), "doc", []Chunk{{ID: "doc#0", Text: "x"}}, ex); err != nil {
+	if _, err := s.extractAndWrite(context.Background(), "doc", []Chunk{{ID: "doc#0", Text: "x"}}, ex); err != nil {
 		t.Fatalf("an extraction failure must not fail ingest: %v", err)
 	}
 	if got, _ := IngestFailures(); got != before+1 {
@@ -153,7 +153,7 @@ func TestAFailedReExtractionKeepsThePreviousGraph(t *testing.T) {
 	s := openStore(t)
 	ctx := context.Background()
 	first := &DocumentGraph{Entities: []cortexdb.ToolEntityInput{{Name: "nfs-gw", Type: "Gateway", ChunkIDs: []string{"doc#0"}}}}
-	if err := s.writeDocumentGraph(ctx, "doc", first); err != nil {
+	if _, err := s.writeDocumentGraph(ctx, "doc", first); err != nil {
 		t.Fatal(err)
 	}
 	chunks := []Chunk{{ID: "doc#0", Text: "x"}}
@@ -161,7 +161,7 @@ func TestAFailedReExtractionKeepsThePreviousGraph(t *testing.T) {
 		"failed": &stubExtractor{err: errors.New("alchemy is down")},
 		"held":   &stubExtractor{graph: &DocumentGraph{Held: "held by alchemy job j"}},
 	} {
-		if err := s.extractAndWrite(ctx, "doc", chunks, ex); err != nil {
+		if _, err := s.extractAndWrite(ctx, "doc", chunks, ex); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		res, err := s.tb.FindNodes(ctx, cortexdb.ToolFindNodesRequest{Names: []string{"nfs-gw"}, Limit: 1})
@@ -172,7 +172,7 @@ func TestAFailedReExtractionKeepsThePreviousGraph(t *testing.T) {
 	// A new graph replaces the old one, so nothing from a superseded version
 	// of the document lingers beside the current one.
 	second := &stubExtractor{graph: &DocumentGraph{Entities: []cortexdb.ToolEntityInput{{Name: "node-a", Type: "Node", ChunkIDs: []string{"doc#0"}}}}}
-	if err := s.extractAndWrite(ctx, "doc", chunks, second); err != nil {
+	if _, err := s.extractAndWrite(ctx, "doc", chunks, second); err != nil {
 		t.Fatal(err)
 	}
 	res, _ := s.tb.FindNodes(ctx, cortexdb.ToolFindNodesRequest{Names: []string{"nfs-gw"}, Limit: 1})

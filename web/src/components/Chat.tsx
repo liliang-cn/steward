@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Check, ChevronRight, FileText, Loader2, Paperclip, Square, SquarePen, X } from "lucide-react";
+import { ArrowUp, Check, ChevronRight, FileText, Loader2, Paperclip, Square, SquarePen, X, ChevronDown, Server } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/primitives";
+import { LogReport, type Report } from "@/components/LogReport";
 import { Markdown } from "@/components/Markdown";
 import { api, apiError } from "@/lib/api";
 import { MAX_FILES, prepare, release, type Attachment } from "@/lib/attach";
 import { load, store } from "@/lib/store";
+import { call, type Summary, type SystemNames } from "@/lib/systems";
 import { cn } from "@/lib/utils";
 
 type Tool = { name: string; args?: Record<string, unknown>; done: boolean; count: number };
-type Msg = { role: "user" | "assistant"; content: string; tools: Tool[]; files?: Attachment[]; error?: string };
+type Msg = { role: "user" | "assistant"; content: string; tools: Tool[]; files?: Attachment[]; saved?: Saved[]; reports?: Report[]; system?: string; error?: string };
+type Saved = { id: string; text: string; undone?: boolean };
 
 const SESSION = "oss_session";
 
@@ -30,6 +33,9 @@ function argPreview(args?: Record<string, unknown>): string {
 }
 
 const toolLabel = (name: string) => name.replace(/_/g, " ");
+
+// logs names the attached files that are analyzed before the question is asked.
+const logs = (m?: Msg) => (m?.files || []).filter((a) => !a.preview).map((a) => a.file.name).join(", ");
 
 // Steps is what the assistant looked up: one line, which opens into all of them.
 function Steps({ tools, running }: { tools: Tool[]; running: boolean }) {
@@ -67,12 +73,13 @@ function Steps({ tools, running }: { tools: Tool[]; running: boolean }) {
 }
 
 // question is the request for a question: JSON, or a form when it carries files.
-function question(session: string, text: string, files: Attachment[]): RequestInit {
+function question(session: string, system: string, text: string, files: Attachment[]): RequestInit {
   if (!files.length) {
-    return { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: session, message: text }) };
+    return { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: session, system, message: text }) };
   }
   const form = new FormData();
   form.append("session_id", session);
+  form.append("system", system);
   form.append("message", text);
   for (const a of files) form.append("file", a.file, a.file.name);
   return { body: form };
@@ -97,7 +104,18 @@ function Files({ list, onRemove }: { list: Attachment[]; onRemove?: (a: Attachme
   );
 }
 
-export function Chat({ title }: { title: string }) {
+type Props = {
+  names: SystemNames | null; // of the systems a chat can be about; null when there are none
+  systems: Summary[];
+  about: string;
+  onAbout: (id: string) => void;
+  onAdd?: () => void;
+  starter: { text: string; n: number }; // a new n starts a new chat, with text if any
+};
+
+const ADD = "+add";
+
+export function Chat({ names, systems, about, onAbout, onAdd, starter }: Props) {
   const sid = useRef(load(SESSION) || newSession());
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
@@ -155,6 +173,13 @@ export function Chat({ title }: { title: string }) {
         }
         return { ...a, tools };
       });
+    } else if (f.t === "report") {
+      patchLast((a) => ({ ...a, reports: [...(a.reports || []), f.report] }));
+    } else if (f.t === "about") {
+      onAbout(f.id); // the question named it
+      patchLast((a) => ({ ...a, system: f.id }));
+    } else if (f.t === "saved") {
+      patchLast((a) => ({ ...a, saved: [...(a.saved || []), { id: f.id, text: f.d }] }));
     } else if (f.t === "error") {
       patchLast((a) => ({ ...a, error: String(f.d) }));
     }
@@ -180,23 +205,49 @@ export function Chat({ title }: { title: string }) {
     setFiles((all) => all.filter((x) => x.id !== a.id));
   }
 
-  async function send() {
-    const text = input.trim();
-    const attached = files;
+  // A chat stays with one system: its history must not end up in another one's.
+  function choose(id: string) {
+    if (id === ADD) return onAdd?.();
+    if (messages.length > 0) startOver();
+    onAbout(id);
+  }
+
+  const started = useRef(starter.n);
+  useEffect(() => {
+    if (starter.n === started.current || busy) return;
+    started.current = starter.n;
+    if (messages.length > 0) startOver();
+    if (starter.text) send(starter.text);
+  }, [starter.n, busy]);
+
+  async function undo(msg: number, note: Saved, system: string) {
+    try {
+      await call("DELETE", `/${system}/notes/${note.id}`);
+    } catch {
+      return;
+    }
+    setMessages((all) => all.map((m, i) => (i === msg ? { ...m, saved: m.saved?.map((s) => (s.id === note.id ? { ...s, undone: true } : s)) } : m)));
+  }
+
+  async function send(given?: string) {
+    const text = given ?? input.trim();
+    const attached = given ? [] : files;
     if ((!text && !attached.length) || busy) return;
     const stop = new AbortController();
     abort.current = stop;
     follow.current = true;
-    setInput("");
-    setFiles([]);
+    if (!given) {
+      setInput("");
+      setFiles([]);
+    }
     setFileError("");
     setBusy(true);
-    setMessages((m) => [...m, { role: "user", content: text, tools: [], files: attached }, { role: "assistant", content: "", tools: [] }]);
+    setMessages((m) => [...m, { role: "user", content: text, tools: [], files: attached }, { role: "assistant", content: "", tools: [], system: about }]);
 
     try {
       const res = await api("/api/chat/stream", {
         method: "POST",
-        ...question(sid.current, text, attached),
+        ...question(sid.current, about, text, attached),
         signal: stop.signal,
       });
       if (!res.ok) {
@@ -286,9 +337,9 @@ export function Chat({ title }: { title: string }) {
         {messages.length === 0 ? (
           <div className="mx-auto flex h-full max-w-[46rem] flex-col justify-end px-4 pb-6 md:justify-center md:px-6">
             <h2 className="text-balance text-2xl font-semibold tracking-tight md:text-[28px]">What do you need to find out?</h2>
-            <p className="mt-2 max-w-[34rem] text-[15px] leading-relaxed text-muted-foreground">
-              {title} answers from the documentation it was given and names its sources. Follow-up questions remember this chat.
-            </p>
+            <Button type="button" variant="outline" onClick={() => fileRef.current?.click()} className="mt-5 self-start">
+              <Paperclip className="h-4 w-4" /> Analyze a log or support bundle
+            </Button>
           </div>
         ) : (
           <div className="mx-auto max-w-[46rem] space-y-6 px-4 py-6 md:px-6">
@@ -301,9 +352,30 @@ export function Chat({ title }: { title: string }) {
                 </div>
               ) : (
                 <div key={i}>
+                  {m.reports?.map((r, j) => <LogReport key={j} r={r} />)}
                   {m.tools.length > 0 && <Steps tools={m.tools} running={running && !m.content} />}
                   {m.content && <Markdown>{m.content}</Markdown>}
-                  {running && !m.content && <Dots />}
+                  {running && !m.content && (
+                    <div className="flex items-center gap-2.5 text-sm text-muted-foreground">
+                      <Dots />
+                      {!m.reports && !m.tools.length && logs(messages[i - 1]) && <span className="min-w-0 truncate">Reading {logs(messages[i - 1])}</span>}
+                    </div>
+                  )}
+                  {m.saved && m.saved.length > 0 && (
+                    <ul className="mt-3 space-y-1 text-sm text-muted-foreground">
+                      {m.saved.map((n) => (
+                        <li key={n.id} className="flex items-start gap-2">
+                          <Check className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                          <span className={cn("min-w-0 break-words", n.undone && "line-through")}>Saved: {n.text}</span>
+                          {!n.undone && (
+                            <button type="button" onClick={() => undo(i, n, m.system || "")} className="shrink-0 font-medium text-primary hover:underline">
+                              Undo
+                            </button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   {m.error && <p className="mt-2 text-sm text-destructive">{m.error}</p>}
                 </div>
               );
@@ -324,13 +396,7 @@ export function Chat({ title }: { title: string }) {
           <p className="text-[13px] text-muted-foreground">Pictures go to the AI service as they are, with any names in them. Names in logs are hidden.</p>
         )}
         {fileError && <p role="alert" className="text-sm text-destructive">{fileError}</p>}
-        <div className="flex items-end gap-2">
-        {messages.length > 0 && (
-          <Button type="button" variant="outline" size="icon" disabled={busy} onClick={startOver} aria-label="New chat" title="New chat" className="mb-[3px] md:mb-[5px]">
-            <SquarePen className="h-[18px] w-[18px]" />
-          </Button>
-        )}
-        <div className="flex min-w-0 flex-1 items-end rounded-lg border border-input bg-card p-[2px] focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
+        <div className="rounded-xl border border-input bg-card p-1.5 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
           <input
             ref={fileRef}
             type="file"
@@ -342,9 +408,6 @@ export function Chat({ title }: { title: string }) {
               add(list);
             }}
           />
-          <Button type="button" variant="ghost" size="icon" disabled={files.length >= MAX_FILES} onClick={() => fileRef.current?.click()} aria-label="Attach a log or a picture" title="Attach a log or a picture">
-            <Paperclip className="h-[18px] w-[18px]" />
-          </Button>
           <Textarea
             ref={inputRef}
             value={input}
@@ -359,18 +422,57 @@ export function Chat({ title }: { title: string }) {
             aria-label="Your question"
             placeholder="Ask a question"
             rows={1}
-            className="max-h-40 pl-1 focus-visible:outline-none"
+            className="block max-h-40 w-full px-2.5 focus-visible:outline-none"
           />
-          {busy ? (
-            <Button type="button" variant="ghost" size="icon" onClick={() => abort.current?.abort()} aria-label="Stop" title="Stop">
-              <Square className="h-4 w-4 fill-current" />
+          <div className="flex items-center gap-0.5">
+            {messages.length > 0 && (
+              <Button type="button" variant="ghost" size="icon" disabled={busy} onClick={() => startOver()} aria-label="New chat" title="New chat" className="shrink-0">
+                <SquarePen className="h-[18px] w-[18px]" />
+              </Button>
+            )}
+            <Button type="button" variant="ghost" size="icon" disabled={files.length >= MAX_FILES} onClick={() => fileRef.current?.click()} aria-label="Attach a log or a picture" title="Attach a log or a picture" className="shrink-0">
+              <Paperclip className="h-[18px] w-[18px]" />
             </Button>
-          ) : (
-            <Button type="submit" size="icon" disabled={!input.trim() && !files.length} aria-label="Send" title="Send">
-              <ArrowUp className="h-5 w-5" />
-            </Button>
-          )}
-        </div>
+            {names && (
+              // The browser's own list, which works everywhere, under a button that looks like the others.
+              <div
+                className={cn(
+                  "relative flex h-9 min-w-0 items-center gap-1.5 rounded-md px-2.5 text-sm font-medium focus-within:ring-2 focus-within:ring-ring",
+                  about ? "bg-secondary text-foreground" : "text-muted-foreground",
+                  busy ? "opacity-50" : "hover:bg-secondary hover:text-foreground",
+                )}
+              >
+                <Server className={cn("h-4 w-4 shrink-0", about && "text-primary")} />
+                <span className="truncate">{systems.find((s) => s.id === about)?.name || `Choose a ${names.singular}`}</span>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                <select
+                  id="chat-system"
+                  aria-label={`The ${names.singular} this chat is about`}
+                  title={`The ${names.singular} this chat is about`}
+                  value={about}
+                  disabled={busy}
+                  onChange={(e) => choose(e.target.value)}
+                  className="absolute inset-0 h-full w-full cursor-pointer appearance-none text-base opacity-0 disabled:cursor-default md:text-sm"
+                >
+                  <option value="">No {names.singular}</option>
+                  {systems.map((s) => (
+                    <option key={s.id} value={s.id}>{s.name}</option>
+                  ))}
+                  {onAdd && <option value={ADD}>Add a {names.singular}…</option>}
+                </select>
+              </div>
+            )}
+            <span className="flex-1" />
+            {busy ? (
+              <Button type="button" variant="ghost" size="icon" onClick={() => abort.current?.abort()} aria-label="Stop" title="Stop" className="shrink-0">
+                <Square className="h-4 w-4 fill-current" />
+              </Button>
+            ) : (
+              <Button type="submit" size="icon" disabled={!input.trim() && !files.length} aria-label="Send" title="Send" className="shrink-0">
+                <ArrowUp className="h-5 w-5" />
+              </Button>
+            )}
+          </div>
         </div>
       </form>
     </div>

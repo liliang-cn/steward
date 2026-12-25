@@ -24,6 +24,8 @@ const (
 	maxChatImages   = 4         // shown again with every later question of the chat
 	maxKeptImages   = 256 << 20 // bytes, all chats together
 	maxKeptChats    = 500
+	maxShown        = 100 // problems of one log on the page
+	tellAgain       = 10  // questions; the history before may have been summarized
 	imageOnlyFormat = "%s is not a log, a text file or a PNG, JPEG, WebP or GIF picture"
 )
 
@@ -41,6 +43,9 @@ type chatFiles struct {
 	names  *loganalyze.Aliases
 	images []agdomain.MessagePart
 	bytes  int
+	system string // the one the chat is about
+	told   string // version of what the model was told about it
+	since  int    // questions since then
 }
 
 // attached keeps the chatFiles of recent chats in memory.
@@ -55,6 +60,17 @@ type turn struct {
 	message string
 	names   *loganalyze.Aliases
 	images  []agdomain.MessagePart
+	reports []logReport
+}
+
+// logReport is what was found in an attached log, for the page.
+type logReport struct {
+	Name         string             `json:"name"`
+	FilesScanned int                `json:"files_scanned"`
+	FilesTotal   int                `json:"files_total"`
+	Findings     int                `json:"findings"`
+	Problems     int                `json:"problems"`
+	Groups       []loganalyze.Group `json:"groups"` // the first maxShown
 }
 
 // readAttachments reads the "file" fields of a multipart request.
@@ -121,18 +137,36 @@ func readUpload(h *multipart.FileHeader) (upload, int, error) {
 
 // attach puts the files before the question, with the names in them hidden, and adds
 // the chat's earlier pictures. The caller restores the names in the answer.
-func (s *Server) attach(ctx context.Context, chat, question string, files []upload) (turn, int, error) {
+func (s *Server) attach(ctx context.Context, chat, question, system string, files []upload) (turn, int, error) {
 	c := s.chats.get(chat)
 	if c == nil {
-		if len(files) == 0 {
+		if len(files) == 0 && system == "" {
 			return turn{message: question, names: loganalyze.NewChatAliases()}, 0, nil
 		}
 		c = &chatFiles{names: loganalyze.NewChatAliases()}
 	}
 	// A copy: another question in the same chat may be running.
-	next := &chatFiles{names: c.names.Clone(), images: append([]agdomain.MessagePart{}, c.images...), bytes: c.bytes}
+	next := &chatFiles{names: c.names, images: append([]agdomain.MessagePart{}, c.images...), bytes: c.bytes, system: c.system, told: c.told, since: c.since + 1}
 	var parts []string
+	if system != c.system {
+		if c.system != "" {
+			// Its history is full of the other one, perhaps another customer's.
+			return turn{}, http.StatusConflict, fmt.Errorf("this chat is about another %s: start a new one", s.opts.Systems.Singular())
+		}
+		next.system = system
+	}
+	if system != "" {
+		text, version, err := s.describeSystem(system, next.names)
+		if err != nil {
+			return turn{}, http.StatusNotFound, fmt.Errorf("the %s: %w", s.opts.Systems.Singular(), err)
+		}
+		if version != next.told || next.since >= tellAgain {
+			next.told, next.since = version, 0
+			parts = append(parts, text)
+		}
+	}
 	pictures := 0
+	var reports []logReport
 	for _, f := range files {
 		if f.image != nil {
 			next.images = append(next.images, *f.image)
@@ -140,11 +174,14 @@ func (s *Server) attach(ctx context.Context, chat, question string, files []uplo
 			pictures++
 			continue
 		}
-		text, code, err := s.describe(ctx, f, next.names)
+		text, rep, code, err := s.describe(ctx, f, next.names)
 		if err != nil {
 			return turn{}, code, err
 		}
 		parts = append(parts, text)
+		if rep != nil {
+			reports = append(reports, *rep)
+		}
 	}
 	for len(next.images) > maxChatImages {
 		next.bytes -= len(next.images[0].Image.Base64)
@@ -157,34 +194,39 @@ func (s *Server) attach(ctx context.Context, chat, question string, files []uplo
 		parts = append(parts, "The pictures you see were attached to earlier questions in this chat.")
 	}
 	s.chats.put(chat, next)
-	return turn{message: strings.Join(append(parts, next.names.Hide(question)), "\n\n"), names: next.names.Clone(), images: next.images}, 0, nil
+	return turn{message: strings.Join(append(parts, next.names.Hide(question)), "\n\n"), names: next.names, images: next.images, reports: reports}, 0, nil
 }
 
 // describe analyzes an attached log, or archive of logs, for the model.
-func (s *Server) describe(ctx context.Context, u upload, names *loganalyze.Aliases) (string, int, error) {
+func (s *Server) describe(ctx context.Context, u upload, names *loganalyze.Aliases) (string, *logReport, int, error) {
 	f, err := u.hdr.Open()
 	if err != nil {
-		return "", http.StatusInternalServerError, err
+		return "", nil, http.StatusInternalServerError, err
 	}
 	defer f.Close()
 	tmp, err := os.CreateTemp("", "oss-upload-*"+ext(u.name))
 	if err != nil {
-		return "", http.StatusInternalServerError, err
+		return "", nil, http.StatusInternalServerError, err
 	}
 	defer os.Remove(tmp.Name())
 	_, err = io.Copy(tmp, f)
 	if err := errors.Join(err, tmp.Close()); err != nil {
-		return "", http.StatusInternalServerError, err
+		return "", nil, http.StatusInternalServerError, err
 	}
 	rep, root, cleanup, code, err := s.analyze(ctx, tmp.Name())
 	if err != nil {
-		return "", code, fmt.Errorf("%s: %w", u.name, err)
+		return "", nil, code, fmt.Errorf("%s: %w", u.name, err)
 	}
 	defer cleanup()
 	if rep.FilesScanned == 0 {
-		return "", http.StatusUnsupportedMediaType, fmt.Errorf(imageOnlyFormat, u.name)
+		return "", nil, http.StatusUnsupportedMediaType, fmt.Errorf(imageOnlyFormat, u.name)
 	}
-	return rep.ForChat(names, u.name, root, s.dom.HostPatterns, s.dom.SecretPatterns), 0, nil
+	shown := &logReport{Name: u.name, FilesScanned: rep.FilesScanned, FilesTotal: rep.FilesTotal, Findings: rep.Findings,
+		Problems: len(rep.Groups), Groups: rep.Groups[:min(len(rep.Groups), maxShown)]}
+	if rep.FilesTotal == 1 && len(rep.Groups) == 0 {
+		shown = nil // most likely no log at all, but a configuration file or some output
+	}
+	return rep.ForChat(names, u.name, root, s.dom.HostPatterns, s.dom.SecretPatterns), shown, 0, nil
 }
 
 func (a *attached) get(chat string) *chatFiles {

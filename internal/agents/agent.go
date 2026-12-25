@@ -113,7 +113,24 @@ func BuildExtractor(cfg config.Config, dom *domain.Domain) (knowledge.DocumentEx
 	if err != nil {
 		return nil, fmt.Errorf("build LLM extractor: %w", err)
 	}
-	return knowledge.PerChunk(extract.New(llm, dom)), nil
+	ex := extract.New(llm, dom).WithModel(strings.Join([]string{cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMReasoningEffort}, "\x00"))
+	if path := extractCachePath(cfg); path != "" {
+		ex.WithCache(extract.NewCache(path))
+	}
+	return knowledge.PerChunk(ex), nil
+}
+
+// extractCachePath is where extractions are remembered; empty is nowhere.
+func extractCachePath(cfg config.Config) string {
+	switch p := strings.TrimSpace(cfg.ExtractCachePath); {
+	case strings.EqualFold(p, "off"):
+		return ""
+	case p != "":
+		return p
+	case cfg.KnowledgeDBPath == "" || cfg.KnowledgeDBPath == ":memory:":
+		return ""
+	}
+	return filepath.Join(filepath.Dir(cfg.KnowledgeDBPath), "extract-cache.db")
 }
 
 // AlchemyExtractor is the alchemy-backed extractor for this configuration,

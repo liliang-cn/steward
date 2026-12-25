@@ -354,10 +354,7 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
 
         {!shown && (
           <div className="absolute inset-0 flex flex-col items-start justify-center px-6 md:items-center md:text-center">
-            <p className="max-w-[26rem] text-[15px] leading-relaxed text-muted-foreground">
-              See how things in the documentation relate. Search for a name, or start from the best-connected ones. Choose a node to see what it is linked to.
-            </p>
-            <Button onClick={() => loadAll()} disabled={loading} className="mt-4">
+            <Button onClick={() => loadAll()} disabled={loading}>
               Show the overview
             </Button>
           </div>

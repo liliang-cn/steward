@@ -3,6 +3,7 @@ package steward
 import (
 	"net/http"
 
+	"github.com/liliang-cn/steward/internal/agents"
 	"github.com/liliang-cn/steward/internal/httpapi"
 	"github.com/liliang-cn/steward/web"
 )
@@ -22,6 +23,9 @@ type WebOptions struct {
 	RatePerMinute int
 	// Settings, when set, adds a view to change the title and the AI service.
 	Settings *WebSettingsOptions
+	// Systems, when set, adds a view of the users' systems, and lets a chat be about
+	// one. Everybody sees all of them; those Settings allows connect and delete them.
+	Systems *Systems
 }
 
 // WebHandler is steward's web page at / with its API under /api. It has no login
@@ -45,6 +49,10 @@ func (a *Agent) WebHandler(o WebOptions) http.Handler {
 	if o.Settings != nil {
 		s := newWebSettings(a, *o.Settings)
 		h.Settings, h.MayConfigure, h.Title = s, s.allowed, s.name
+	}
+	if o.Systems != nil {
+		agents.RegisterSystemTools(a.svc, o.Systems.Singular())
+		h.Systems = o.Systems
 	}
 	return httpapi.New(a.svc, a.store, a.dom, h).Routes()
 }
