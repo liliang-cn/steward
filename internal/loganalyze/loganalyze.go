@@ -84,9 +84,25 @@ var skipExt = map[string]bool{
 // These encode universal log semantics (not a product). Group 1, when present,
 // is treated as the human message; otherwise the whole match is the message.
 var (
-	reFatal = regexp.MustCompile(`(?i)\b(FATAL|CRITICAL|EMERG|ALERT|panic:|kernel BUG|general protection fault|segfault|oom-killer|Out of memory)\b`)
-	reError = regexp.MustCompile(`(?i)(\bERROR\b|\bSEVERE\b|\bfailed\b|\bfailure\b|\bcannot\b|\bunable to\b|[A-Za-z_][A-Za-z0-9_.]*(?:Exception|Error)\b|Traceback \(most recent call last\))`)
+	//
+	// reCrash is what is fatal whatever level the line claims. The bare words
+	// "critical" and "fatal" are only errors: they also occur in prose.
+	reCrash = regexp.MustCompile(`(?i)(\bpanic:|\bkernel BUG\b|\bgeneral protection fault\b|\bsegfault\b|\boom-killer\b|\bOut of memory\b|\bcritical \w+ error\b|\bfatal(?: error)?:)`)
+	reError = regexp.MustCompile(`(?i)(\bERROR\b|\bSEVERE\b|\bfatal\b|\bcritical\b|\bfailed\b|\bfailure\b|\bcannot\b|\bunable to\b|[A-Za-z_][A-Za-z0-9_.]*(?:Exception|Error)\b|Traceback \(most recent call last\))`)
 	reWarn  = regexp.MustCompile(`(?i)\b(WARN|WARNING)\b`)
+
+	// reLevel finds the level a line declares: WARN as a word of its own in
+	// capitals, [warn], level=warn, "level":"warn", or a leading "warning:".
+	reLevel = regexp.MustCompile(`(?:^|[\s\[|<])(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|SEVERE|CRIT|CRITICAL|FATAL|EMERG|ALERT)(?:[\s\]|>:]|$)` +
+		`|\[(trace|debug|info|notice|warn|warning|error|crit|alert|emerg)\]` +
+		`|\b(?i:level|lvl|severity)["']?\s*[=:]\s*["']?([A-Za-z]+)` +
+		`|^\s*(debug|info|notice|warning|error|crit|critical|fatal|alert|emerg):\s`)
+
+	// reSyslogHead is "<time> <host> <program>[<pid>]: ". Group 1 is the program.
+	reSyslogHead = regexp.MustCompile(`^(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+([^\s:\[]+)(?:\[\d+\])?:\s?`)
+
+	// reFrame is one frame of a JVM stack trace. Syslog writes a tab as #011.
+	reFrame = regexp.MustCompile(`^(?:\s|#011)*(?:at\s+[\w.$/<>@-]+\(|\.\.\. \d+ (?:more|common frames))`)
 
 	// reNoise matches generic structured-report scaffolding — banner lines, field
 	// labels, and separators that merely contain the word "error" but carry no
@@ -284,7 +300,7 @@ func score(g Group) float64 {
 		s += 60 + float64(len(g.Sample.Context))*3
 	}
 	if g.Sample.Source == "domain" { // matched a product-specific error_pattern
-		s += 40
+		s += 200 // more than a long backtrace and many repeats add to a generic one
 	}
 	s += float64(len(g.Files)) * 5
 	// log-scaled count: 1→0, 10→~23, 100→~46, 15000→~96
@@ -354,7 +370,8 @@ func scanFile(path, rel string, domainPatterns, domainSecrets []*regexp.Regexp) 
 			if strings.TrimSpace(lines[j]) == "" {
 				break
 			}
-			if reCont.MatchString(lines[j]) {
+			_, body := splitSyslog(lines[j])
+			if reCont.MatchString(lines[j]) || reFrame.MatchString(body) || strings.HasPrefix(body, "Caused by:") {
 				fnd.Context = append(fnd.Context, scrub(strings.TrimRight(lines[j], " \t"), domainSecrets))
 				continue
 			}
@@ -380,22 +397,69 @@ func classify(line string, domainPatterns []*regexp.Regexp) (sev, msg, src strin
 	if reNoise.MatchString(line) {
 		return "", "", "" // structured-report scaffolding, not a distinct problem
 	}
-	if m := reFatal.FindString(line); m != "" {
+	switch {
+	case reCrash.MatchString(line):
 		return "FATAL", line, "generic"
+	case reError.MatchString(line):
+		sev = "ERROR"
+	case reWarn.MatchString(line):
+		sev = "WARN"
 	}
-	if m := reError.FindString(line); m != "" {
-		return "ERROR", line, "generic"
+	_, body := splitSyslog(line)
+	if sev != "" && reFrame.MatchString(body) {
+		return "", "", "" // context of the exception above it, not a problem of its own
 	}
-	if m := reWarn.FindString(line); m != "" {
-		return "WARN", line, "generic"
+	switch declared := declaredLevel(body); {
+	case declared == "FATAL":
+		sev = "FATAL"
+	case sev == "ERROR" && declared != "" && declared != "ERROR":
+		sev = "WARN" // the program itself did not call this an error
 	}
-	return "", "", ""
+	if sev == "" {
+		return "", "", ""
+	}
+	return sev, line, "generic"
+}
+
+// declaredLevel is the level the program gave the line: FATAL, ERROR, WARN or
+// INFO (which covers everything lower), or "" when it gave none.
+func declaredLevel(body string) string {
+	m := reLevel.FindStringSubmatch(body)
+	if m == nil {
+		return ""
+	}
+	switch strings.ToUpper(m[1] + m[2] + m[3] + m[4]) {
+	case "FATAL", "CRIT", "CRITICAL", "EMERG", "ALERT", "PANIC":
+		return "FATAL"
+	case "ERROR", "ERR", "SEVERE":
+		return "ERROR"
+	case "WARN", "WARNING":
+		return "WARN"
+	case "TRACE", "DEBUG", "INFO", "NOTICE":
+		return "INFO"
+	}
+	return ""
+}
+
+// splitSyslog separates a syslog header from the message. program is empty and
+// body the whole line when there is no header.
+func splitSyslog(line string) (program, body string) {
+	m := reSyslogHead.FindStringSubmatchIndex(line)
+	if m == nil {
+		return "", line
+	}
+	return line[m[2]:m[3]], line[m[1]:]
 }
 
 // signature normalizes a message so distinct occurrences of the same problem
-// collapse to one group: timestamps, hex/uuid ids, and numbers are masked.
+// collapse to one group: timestamps, hex/uuid ids, and numbers are masked. The
+// host is dropped too: one problem on three nodes is one problem, and Files still
+// says where it was seen.
 func signature(msg string) string {
 	s := strings.TrimSpace(msg)
+	if program, body := splitSyslog(s); program != "" {
+		s = program + ": " + body
+	}
 	s = reSyslogTS.ReplaceAllString(s, "")
 	s = reTimestamp.ReplaceAllString(s, "<ts>")
 	s = reUUID.ReplaceAllString(s, "<uuid>")
