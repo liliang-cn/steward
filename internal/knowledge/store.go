@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -127,10 +128,34 @@ func (s *Store) recallBySource(ctx context.Context, query string, topK int) (pro
 	if reference, err = recall(referenceSource); err != nil {
 		return nil, nil, nil, err
 	}
+	reference = dropRepeatedOptions(reference)
 	if code, err = recall(codeSource); err != nil {
 		return nil, nil, nil, err
 	}
 	return prose, reference, code, nil
+}
+
+// repeatedOptionRe is the start of a command-line option's or argument's text
+// (see cligraph), up to where the command it belongs to has been named.
+var repeatedOptionRe = regexp.MustCompile("^(?:Option|Positional argument) of `[^`]*`: ")
+
+// dropRepeatedOptions keeps the best-ranked of options that differ only in the
+// command they belong to. A program that offers one flag on three commands
+// otherwise fills a result with three copies of the same line.
+func dropRepeatedOptions(in []core.ScoredEmbedding) []core.ScoredEmbedding {
+	seen := map[string]bool{}
+	out := make([]core.ScoredEmbedding, 0, len(in))
+	for _, r := range in {
+		if loc := repeatedOptionRe.FindStringIndex(r.Content); loc != nil {
+			key := r.Content[loc[1]:]
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // mergeSources is the result a search returns: prose uncapped, a command-line

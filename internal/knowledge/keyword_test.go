@@ -113,3 +113,28 @@ func TestTheTwoKindsOfBaseDoNotMix(t *testing.T) {
 		t.Errorf("wrote to an embedded base without an embedder: %v", err)
 	}
 }
+
+func TestAnOptionSharedByCommandsIsReturnedOnce(t *testing.T) {
+	ctx, s := context.Background(), keywordStore(t)
+	texts := map[string]string{"cmd": "Command: tool pool create\n  --handler NAME"}
+	for _, c := range []string{"pool create", "pool modify", "group create"} {
+		texts[c] = "Option of `tool " + c + "`: --handler NAME"
+	}
+	texts["other"] = "Option of `tool pool list`: --handler-list"
+	if err := s.EmbedBatch(ctx, texts, map[string]string{"source": SourceCLIReference}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := s.SearchSemantic(ctx, "handler", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same := 0
+	for _, h := range hits {
+		if strings.HasSuffix(h.Content, "`: --handler NAME") {
+			same++
+		}
+	}
+	if same != 1 || len(hits) != 3 {
+		t.Errorf("%d copies among %d hits: %+v", same, len(hits), hits)
+	}
+}

@@ -40,6 +40,7 @@ type Command struct {
 type Flag struct {
 	Short    string
 	Long     string
+	Aliases  []string // further spellings beyond the first short and long one
 	Value    string
 	Default  string
 	Possible []string
@@ -76,14 +77,14 @@ const (
 
 // headerRe is a section heading: unindented, a name, a colon, and possibly the
 // section's first line on the same line ("Usage: tool [OPTIONS]").
-var headerRe = regexp.MustCompile(`^([A-Za-z][A-Za-z ]{0,30}):(?:\s+(.*))?$`)
+var headerRe = regexp.MustCompile(`^([A-Za-z][A-Za-z -]{0,40}):(?:\s+(.*))?$`)
 
 func classify(name string) section {
 	n := strings.ToLower(strings.TrimSpace(name))
 	switch {
 	case strings.Contains(n, "usage"):
 		return secUsage
-	case strings.Contains(n, "global") && (strings.Contains(n, "flag") || strings.Contains(n, "option")):
+	case (strings.Contains(n, "global") || strings.Contains(n, "general")) && (strings.Contains(n, "flag") || strings.Contains(n, "option")):
 		return secGlobalFlags
 	case strings.Contains(n, "command"):
 		return secCommands
@@ -156,6 +157,11 @@ func Parse(page Page) Command {
 	}
 	for _, e := range sections[secArgs] {
 		if a, ok := parseArg(e); ok {
+			// argparse says "several" only in the usage line: "[node ...]" when
+			// optional, "node [node ...]" when at least one is needed.
+			if strings.Contains(cmd.Usage, "["+a.Name+" ...]") {
+				a.Variadic = true
+			}
 			cmd.Args = append(cmd.Args, a)
 		}
 	}
@@ -169,6 +175,9 @@ func Parse(page Page) Command {
 			continue
 		}
 		cmd.Subcommands = append(cmd.Subcommands, name)
+	}
+	if len(cmd.Subcommands) == 0 {
+		cmd.Subcommands = UsageSubcommands(page.Help)
 	}
 	return cmd
 }
@@ -243,11 +252,17 @@ var (
 
 func parseFlag(e entryLine) (Flag, bool) {
 	m := flagRe.FindStringSubmatch(e.head)
-	if m == nil || (m[1] == "" && m[2] == "") {
-		return Flag{}, false
+	var f Flag
+	var first string
+	if m != nil && (m[1] != "" || m[2] != "") {
+		f, first = Flag{Short: m[1], Long: m[2], Value: m[3]}, m[4]
+	} else {
+		var ok bool
+		if f, first, ok = parseSpellings(e.head); !ok {
+			return Flag{}, false
+		}
 	}
-	f := Flag{Short: m[1], Long: m[2], Value: m[3]}
-	desc := strings.TrimSpace(strings.Join(append([]string{m[4]}, e.more...), " "))
+	desc := strings.TrimSpace(strings.Join(append([]string{first}, e.more...), " "))
 	if d := defaultRe.FindStringSubmatch(desc); d != nil {
 		f.Default = strings.Trim(strings.TrimSpace(d[1]+d[2]), `"`)
 	}
@@ -260,6 +275,90 @@ func parseFlag(e entryLine) (Flag, bool) {
 	}
 	f.Desc = strings.Join(strings.Fields(desc), " ")
 	return f, true
+}
+
+// spellingRe is one spelling of a flag with its value: "-s POOL", "--force[=...]",
+// "--type {a,b}".
+var spellingRe = regexp.MustCompile(`^(--?[A-Za-z0-9?@][\w.-]*)(?:[ =](.+)|(\[=.*\]))?$`)
+
+// parseSpellings reads a flag entry that repeats the value after each spelling
+// or puts the long form first, as argparse does: "-s POOL, --pool POOL  desc".
+func parseSpellings(head string) (f Flag, desc string, ok bool) {
+	spec := strings.TrimSpace(head)
+	if i := strings.Index(spec, "  "); i >= 0 {
+		spec, desc = spec[:i], strings.TrimSpace(spec[i:])
+	}
+	for _, part := range splitTopLevel(spec) {
+		m := spellingRe.FindStringSubmatch(part)
+		if m == nil {
+			return Flag{}, "", false
+		}
+		switch long := strings.HasPrefix(m[1], "--"); {
+		case long && f.Long == "":
+			f.Long = m[1]
+		case !long && f.Short == "":
+			f.Short = m[1]
+		default:
+			f.Aliases = append(f.Aliases, m[1])
+		}
+		if v := m[2] + m[3]; v != "" {
+			f.Value = v
+		}
+	}
+	if v, isChoice := strings.CutPrefix(f.Value, "{"); isChoice && strings.HasSuffix(v, "}") {
+		for _, c := range strings.Split(strings.TrimSuffix(v, "}"), ",") {
+			f.Possible = append(f.Possible, strings.TrimSpace(c))
+		}
+	}
+	return f, desc, f.Name() != ""
+}
+
+// splitTopLevel splits on commas that are not inside brackets or braces.
+func splitTopLevel(s string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i, r := range s {
+		switch r {
+		case '{', '[', '<':
+			depth++
+		case '}', ']', '>':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(s[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	return append(out, strings.TrimSpace(s[start:]))
+}
+
+var (
+	usageRe = regexp.MustCompile(`(?is)(?:^|\n)usage:(.*?)(?:\n[ \t]*\n|$)`)
+	// Only subcommands end a usage line this way; a flag's choices sit inside
+	// the brackets of the flag.
+	usageChoicesRe = regexp.MustCompile(`\{([^{}]+)\}\s+\.\.\.\s*$`)
+)
+
+// UsageSubcommands is the subcommands argparse names in its usage line,
+// "usage: tool [-h] {create,delete} ...". Its own list of them varies by
+// program, down to the heading.
+func UsageSubcommands(help string) []string {
+	u := usageRe.FindStringSubmatch(help)
+	if u == nil {
+		return nil
+	}
+	m := usageChoicesRe.FindStringSubmatch(u[1])
+	if m == nil {
+		return nil
+	}
+	var out []string
+	for _, n := range strings.Split(m[1], ",") {
+		if n = strings.TrimSpace(n); n != "" && n != "help" && n != "completion" {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 var argRe = regexp.MustCompile(`^\s*(<[^>]+>|[A-Za-z][\w-]*)(\.\.\.)?(?:\s{2,}(.*))?$`)
