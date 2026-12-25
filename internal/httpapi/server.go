@@ -640,7 +640,7 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rcleanup()
 
-	rep, err := loganalyze.Analyze(root, s.dom.ErrorPatterns)
+	rep, err := loganalyze.Analyze(root, s.dom.ErrorPatterns, s.dom.SecretPatterns...)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "analyze: "+err.Error())
 		return
@@ -653,12 +653,13 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Query().Get("diagnose") == "true" && s.svc != nil && len(rep.Groups) > 0 {
+		brief, aliases := rep.ForModel(10, s.dom.HostPatterns)
 		prompt := fmt.Sprintf(
 			"You are triaging a log/diagnostic bundle. Below is a de-duplicated digest of "+
 				"the problems found (most severe first). Use knowledge_search to ground your "+
 				"analysis in the source code and docs. Identify the most likely root cause, "+
 				"explain the evidence, and give safe, ordered recovery steps.\n\n%s",
-			rep.Brief(10))
+			brief)
 		s.mu.Lock()
 		res, derr := s.svc.Run(agents.WithKnowledgeSession(r.Context(), ""), prompt,
 			agent.WithSessionID(agents.EphemeralSessionID()))
@@ -666,7 +667,7 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 		if derr != nil {
 			resp["diagnosis_error"] = derr.Error()
 		} else {
-			resp["diagnosis"] = res.Text()
+			resp["diagnosis"] = aliases.Restore(res.Text())
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)

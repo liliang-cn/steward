@@ -453,7 +453,7 @@ func (a *Agent) AnalyzeLog(path string) (*LogReport, error) {
 		return nil, err
 	}
 	defer cleanup()
-	return loganalyze.Analyze(root, a.dom.ErrorPatterns)
+	return loganalyze.Analyze(root, a.dom.ErrorPatterns, a.dom.SecretPatterns...)
 }
 
 // ── knowledge-base updates ──

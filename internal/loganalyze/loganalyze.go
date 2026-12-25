@@ -14,12 +14,14 @@ import (
 	"archive/zip"
 	"bufio"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -37,6 +39,8 @@ type Finding struct {
 	Message   string   // the trigger line (trimmed)
 	Context   []string // following backtrace/continuation lines (best-effort)
 	Source    string   // which detector fired: "domain" or "generic"
+
+	raw string // the whole scrubbed line; Message may be only part of it
 }
 
 // Group is a set of findings sharing a signature (the same underlying problem).
@@ -60,6 +64,7 @@ type Report struct {
 
 const (
 	maxFileBytes = 64 << 20 // skip files larger than 64 MiB
+	maxParallel  = 4        // files scanned at once
 	maxContext   = 8        // backtrace lines captured after a trigger
 	binarySniff  = 8000     // bytes inspected for NUL to detect binary
 )
@@ -162,9 +167,20 @@ func Resolve(path string) (root string, cleanup func(), error error) {
 
 // Analyze walks root and returns a ranked report. domainPatterns are the active
 // domain's compiled error_patterns (may be empty); they augment generic detection.
-func Analyze(root string, domainPatterns []*regexp.Regexp) (*Report, error) {
+// Secrets are removed from every finding; domainSecrets adds the product's own
+// patterns (group 1 = the value) to the generic ones.
+func Analyze(root string, domainPatterns []*regexp.Regexp, domainSecrets ...*regexp.Regexp) (*Report, error) {
 	rep := &Report{Root: root}
 	bySig := map[string]*Group{}
+
+	// Files are scanned concurrently and merged in walk order, so the report does
+	// not depend on timing. The limit bounds memory: a file is held whole.
+	type scan struct {
+		findings []Finding
+		ok       bool
+	}
+	var pending []chan scan
+	slots := make(chan struct{}, min(maxParallel, runtime.GOMAXPROCS(0)))
 
 	walk := func(path string, isDir bool, size int64) {
 		if isDir {
@@ -179,30 +195,14 @@ func Analyze(root string, domainPatterns []*regexp.Regexp) (*Report, error) {
 			rep.FilesSkipped++
 			return
 		}
-		findings, ok := scanFile(path, rel, domainPatterns)
-		if !ok {
-			rep.FilesSkipped++
-			return
-		}
-		rep.FilesScanned++
-		for _, f := range findings {
-			rep.Findings++
-			g := bySig[f.Signature]
-			if g == nil {
-				g = &Group{Signature: f.Signature, Severity: f.Severity, Sample: f}
-				bySig[f.Signature] = g
-			}
-			g.Count++
-			if sevRank(f.Severity) < sevRank(g.Severity) {
-				g.Severity = f.Severity // keep the most severe label
-			}
-			if len(f.Context) > len(g.Sample.Context) {
-				g.Sample = f // prefer the richest sample (with backtrace)
-			}
-			if !contains(g.Files, f.File) {
-				g.Files = append(g.Files, f.File)
-			}
-		}
+		result := make(chan scan, 1)
+		pending = append(pending, result)
+		slots <- struct{}{}
+		go func() {
+			defer func() { <-slots }()
+			findings, ok := scanFile(path, rel, domainPatterns, domainSecrets)
+			result <- scan{findings, ok}
+		}()
 	}
 
 	info, err := os.Stat(root)
@@ -222,6 +222,33 @@ func Analyze(root string, domainPatterns []*regexp.Regexp) (*Report, error) {
 		}
 	} else {
 		walk(root, false, info.Size())
+	}
+
+	for _, result := range pending {
+		res := <-result
+		if !res.ok {
+			rep.FilesSkipped++
+			continue
+		}
+		rep.FilesScanned++
+		for _, f := range res.findings {
+			rep.Findings++
+			g := bySig[f.Signature]
+			if g == nil {
+				g = &Group{Signature: f.Signature, Severity: f.Severity, Sample: f}
+				bySig[f.Signature] = g
+			}
+			g.Count++
+			if sevRank(f.Severity) < sevRank(g.Severity) {
+				g.Severity = f.Severity // keep the most severe label
+			}
+			if len(f.Context) > len(g.Sample.Context) {
+				g.Sample = f // prefer the richest sample (with backtrace)
+			}
+			if !contains(g.Files, f.File) {
+				g.Files = append(g.Files, f.File)
+			}
+		}
 	}
 
 	for _, g := range bySig {
@@ -268,40 +295,59 @@ func score(g Group) float64 {
 }
 
 // scanFile reads a text file and extracts findings. Returns ok=false if the file
-// can't be read or sniffs as binary.
-func scanFile(path, rel string, domainPatterns []*regexp.Regexp) ([]Finding, bool) {
+// can't be read or sniffs as binary. A .gz or .xz file, such as a rotated log, is
+// decompressed as it is read; the size limit then applies to its contents.
+func scanFile(path, rel string, domainPatterns, domainSecrets []*regexp.Regexp) ([]Finding, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, false
 	}
 	defer f.Close()
 
-	// binary sniff
-	head := make([]byte, binarySniff)
-	n, _ := io.ReadFull(f, head)
-	if containsNUL(head[:n]) {
+	src, err := decompressor(path, f)
+	if err != nil {
 		return nil, false
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	limited := &io.LimitedReader{R: src, N: maxFileBytes + 1}
+	r := bufio.NewReaderSize(limited, binarySniff)
+	head, _ := r.Peek(binarySniff)
+	if containsNUL(head) {
 		return nil, false
 	}
 
 	var out []Finding
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 256*1024), 4*1024*1024)
 	lines := make([]string, 0, 1024)
 	for sc.Scan() {
 		lines = append(lines, sc.Text())
+	}
+	if limited.N <= 0 {
+		return nil, false // over the limit once decompressed
+	}
+	if err := sc.Err(); err != nil && !errors.Is(err, bufio.ErrTooLong) {
+		return nil, false // corrupt: count it as skipped, not as read
 	}
 	for i, line := range lines {
 		sev, msg, src := classify(line, domainPatterns)
 		if sev == "" {
 			continue
 		}
+		// Scrub the line, not the message: a pattern that keeps only part of a
+		// line can cut off the key that marks the rest as a secret.
+		clean := scrub(line, domainSecrets)
+		if clean != line {
+			if s, m, from := classify(clean, domainPatterns); s != "" {
+				sev, msg, src = s, m, from
+			} else {
+				msg = clean
+			}
+		}
 		fnd := Finding{
 			File: rel, Line: i + 1, Severity: sev,
 			Message: strings.TrimSpace(msg), Source: src,
 			Signature: signature(msg),
+			raw:       clean,
 		}
 		// capture following continuation/backtrace lines as context
 		for j := i + 1; j < len(lines) && j <= i+maxContext; j++ {
@@ -309,7 +355,7 @@ func scanFile(path, rel string, domainPatterns []*regexp.Regexp) ([]Finding, boo
 				break
 			}
 			if reCont.MatchString(lines[j]) {
-				fnd.Context = append(fnd.Context, strings.TrimRight(lines[j], " \t"))
+				fnd.Context = append(fnd.Context, scrub(strings.TrimRight(lines[j], " \t"), domainSecrets))
 				continue
 			}
 			break
@@ -373,6 +419,9 @@ func looksTextual(path string, size int64) bool {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".gz" || ext == ".xz" { // kern.log.1.gz is a log, x.tar.gz is not
+		ext = strings.ToLower(filepath.Ext(strings.TrimSuffix(path, filepath.Ext(path))))
+	}
 	return !skipExt[ext]
 }
 

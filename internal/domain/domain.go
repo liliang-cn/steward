@@ -25,17 +25,22 @@ type Domain struct {
 	EntityTypes   []string `toml:"entity_types"`   // ontology node types
 	RelationTypes []string `toml:"relation_types"` // ontology edge types
 	// Relations are the edge types whose ends are known. See Relation.
-	Relations        []Relation        `toml:"relation"`
-	ErrorPatternsRaw []string          `toml:"error_patterns"` // regex sources (group 1 = message)
-	Probes           []probes.Probe    `toml:"probes"`         // read-only diagnostic commands
-	Repos            []string          `toml:"repos"`          // upstream repos to ingest
-	RedLines         []safety.RuleSpec `toml:"red_lines"`      // deterministic destructive-command blocks
+	Relations         []Relation        `toml:"relation"`
+	ErrorPatternsRaw  []string          `toml:"error_patterns"`  // regex sources (group 1 = message)
+	SecretPatternsRaw []string          `toml:"secret_patterns"` // extra secrets removed from log findings (group 1 = value)
+	HostPatternsRaw   []string          `toml:"host_patterns"`   // where host names appear in logs (group 1 = name); hidden from the model
+	Probes            []probes.Probe    `toml:"probes"`          // read-only diagnostic commands
+	Repos             []string          `toml:"repos"`           // upstream repos to ingest
+	RedLines          []safety.RuleSpec `toml:"red_lines"`       // deterministic destructive-command blocks
 
 	// Vocabulary holds vocabularies that are NOT the prose one above.
 	Vocabulary Vocabulary `toml:"vocabulary"`
 
 	// ErrorPatterns are compiled from ErrorPatternsRaw at load time.
 	ErrorPatterns []*regexp.Regexp `toml:"-"`
+	// SecretPatterns and HostPatterns likewise, from their Raw lists.
+	SecretPatterns []*regexp.Regexp `toml:"-"`
+	HostPatterns   []*regexp.Regexp `toml:"-"`
 }
 
 // Relation is an edge type that says what may sit on each end.
@@ -306,6 +311,26 @@ func Load(path string) (*Domain, error) {
 			return nil, fmt.Errorf("domain %q: invalid error_pattern %q: %w", path, p, err)
 		}
 		d.ErrorPatterns = append(d.ErrorPatterns, re)
+	}
+	for _, set := range []struct {
+		field string
+		raw   []string
+		out   *[]*regexp.Regexp
+	}{
+		{"secret_pattern", d.SecretPatternsRaw, &d.SecretPatterns},
+		{"host_pattern", d.HostPatternsRaw, &d.HostPatterns},
+	} {
+		for _, p := range set.raw {
+			re, err := regexp.Compile(p)
+			if err != nil {
+				return nil, fmt.Errorf("domain %q: invalid %s %q: %w", path, set.field, p, err)
+			}
+			if re.NumSubexp() < 1 {
+				// Nothing would be hidden, and nothing would say so.
+				return nil, fmt.Errorf("domain %q: %s %q needs a capture group around the value", path, set.field, p)
+			}
+			*set.out = append(*set.out, re)
+		}
 	}
 	return &d, nil
 }

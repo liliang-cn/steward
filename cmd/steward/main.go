@@ -741,7 +741,7 @@ func runAnalyzeLog(path string) {
 	defer cleanup()
 
 	fmt.Printf("== analyzing %s ==\n", path)
-	rep, err := loganalyze.Analyze(root, dom.ErrorPatterns)
+	rep, err := loganalyze.Analyze(root, dom.ErrorPatterns, dom.SecretPatterns...)
 	if err != nil {
 		fail("analyze: %v", err)
 	}
@@ -762,20 +762,21 @@ func runAnalyzeLog(path string) {
 	defer svc.Close()
 	defer store.Close()
 
+	brief, aliases := rep.ForModel(10, dom.HostPatterns)
 	prompt := fmt.Sprintf(
 		"You are triaging a log/diagnostic bundle. Below is a de-duplicated digest of "+
 			"the problems found (most severe first). Use knowledge_search to ground your "+
 			"analysis in the source code and docs. Identify the most likely root cause, "+
 			"explain the evidence, and give safe, ordered recovery steps. Never present a "+
 			"destructive command as a runnable one-liner without an explicit confirmation gate.\n\n%s",
-		rep.Brief(10))
+		brief)
 
 	fmt.Println("\n== AI diagnosis (gpt grounded in code + docs) ==")
 	answer, err := svc.Ask(context.Background(), prompt)
 	if err != nil {
 		fail("diagnose: %v", err)
 	}
-	fmt.Println(answer)
+	fmt.Println(aliases.Restore(answer))
 }
 
 // runImportGraph loads an Understand-Anything knowledge-graph.json into cortexdb
@@ -1059,6 +1060,7 @@ func runDomain() {
 	// the count here next to a suddenly-zero one below is how that gets caught.
 	fmt.Printf("  relation ends : %d\n", len(d.Relations))
 	fmt.Printf("  error patterns: %d\n", len(d.ErrorPatterns))
+	fmt.Printf("  secret/host   : %d/%d patterns\n", len(d.SecretPatterns), len(d.HostPatterns))
 	fmt.Printf("  probes        : %d\n", len(d.Probes))
 	fmt.Printf("  repos         : %d\n", len(d.Repos))
 }
