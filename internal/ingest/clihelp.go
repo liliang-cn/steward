@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/liliang-cn/steward/internal/cligraph"
 )
 
 // CLI help ingestion.
@@ -134,7 +136,8 @@ works, and only fails once an operator has run it.
 `, name, name, name)
 }
 
-// subcommandNames reads the names listed under "Available Commands:".
+// subcommandNames reads the names listed under "Available Commands:", or, for
+// argparse, the choices in the usage line.
 //
 // help and completion are skipped: cobra generates them for every command, they
 // document the help system rather than the product, and completion carries one
@@ -172,6 +175,9 @@ func subcommandNames(help string) []string {
 			continue
 		}
 		names = append(names, sub)
+	}
+	if len(names) == 0 {
+		names = cligraph.UsageSubcommands(help)
 	}
 	return names
 }

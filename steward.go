@@ -95,6 +95,9 @@ type Config struct {
 	EmbAPIKey  string // STEWARD_EMB_API_KEY (defaults to LLMAPIKey)
 	EmbModel   string // STEWARD_EMB_MODEL (default text-embedding-3-small)
 	EmbDim     int    // STEWARD_EMB_DIM (default 1536) — must match the index
+	// DisableEmbeddings searches the knowledge base by keyword and calls no
+	// embedder (STEWARD_EMBEDDINGS=off). A base is built one way or the other.
+	DisableEmbeddings bool
 
 	KnowledgeDBPath string // STEWARD_KNOWLEDGE_DB_PATH (default ./data/knowledge.db)
 	// SharedKnowledgeDBPaths are read-only knowledge bases searched alongside
@@ -208,6 +211,9 @@ func New(cfg Config) (*Agent, error) {
 	}
 	if cfg.EmbDim != 0 {
 		c.EmbDim = cfg.EmbDim
+	}
+	if cfg.DisableEmbeddings {
+		c.EmbeddingsOff = true
 	}
 	if len(cfg.SharedKnowledgeDBPaths) > 0 {
 		c.SharedKnowledgeDBPaths = cfg.SharedKnowledgeDBPaths
@@ -453,7 +459,21 @@ func (a *Agent) AnalyzeLog(path string) (*LogReport, error) {
 		return nil, err
 	}
 	defer cleanup()
-	return loganalyze.Analyze(root, a.dom.ErrorPatterns)
+	return loganalyze.Analyze(root, a.dom.ErrorPatterns, a.dom.SecretPatterns...)
+}
+
+// ErrNoFindings is returned by DiagnoseLog for a report with no problems in it.
+// It does not mean the logs are healthy: check LogReport.FilesScanned.
+var ErrNoFindings = loganalyze.ErrNoFindings
+
+// DiagnoseLog asks the model for the root cause of a report from AnalyzeLog and
+// safe recovery steps, grounded in the knowledge base. Only a digest of the
+// highest-ranked problems is sent, not the logs. Secrets are already gone from
+// the report; host names and addresses are sent as placeholders and are back in
+// the answer. Resource names are sent as they are. Like Ask, it is one turn: do
+// not run it alongside another.
+func (a *Agent) DiagnoseLog(ctx context.Context, report *LogReport) (string, error) {
+	return report.Diagnose(ctx, a.dom.HostPatterns, a.Ask)
 }
 
 // ── knowledge-base updates ──

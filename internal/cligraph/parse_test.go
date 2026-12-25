@@ -3,6 +3,7 @@ package cligraph
 import (
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -116,5 +117,75 @@ func TestParseInlineUsage(t *testing.T) {
 	}
 	if len(argparse.Args) != 1 || argparse.Args[0].Name != "path" {
 		t.Errorf("args = %+v", argparse.Args)
+	}
+}
+
+const argparsePage = `usage: tool pool [-h] [--kind {thin,thick}] [--size SIZE [{a,b} ...]]
+                 {create, delete,
+                 set_size} ...
+
+Manage pools.
+
+options:
+  -h, --help            show this help message and exit
+  -s POOL [POOL ...], --storage-pool POOL [POOL ...]
+                        Pool to use
+  --client, -c, --drbd-client
+                        Be a client
+  --kind {thin,thick}   Kind of pool
+  --target [NODE ...]   Nodes, in order
+
+Pool commands:
+   - create (c)
+   - delete (d)
+`
+
+func TestParseArgparseFlagsAndSubcommands(t *testing.T) {
+	c := Parse(Page{Path: []string{"pool"}, Help: argparsePage})
+	if got := strings.Join(c.Subcommands, " "); got != "create delete set_size" {
+		t.Errorf("subcommands = %q", got)
+	}
+	if f := flagNamed(t, c, "--storage-pool"); f.Short != "-s" || f.Value != "POOL [POOL ...]" || f.Desc != "Pool to use" {
+		t.Errorf("--storage-pool = %+v", f)
+	}
+	if f := flagNamed(t, c, "--client"); f.Short != "-c" || len(f.Aliases) != 1 || f.Aliases[0] != "--drbd-client" || f.Value != "" {
+		t.Errorf("--client = %+v", f)
+	}
+	if f := flagNamed(t, c, "--kind"); strings.Join(f.Possible, " ") != "thin thick" || f.Desc != "Kind of pool" {
+		t.Errorf("--kind = %+v", f)
+	}
+	if f := flagNamed(t, c, "--target"); f.Value != "[NODE ...]" || f.Desc != "Nodes, in order" {
+		t.Errorf("--target = %+v", f)
+	}
+}
+
+// A flag's choices are not subcommands.
+func TestUsageSubcommandsIgnoresFlagChoices(t *testing.T) {
+	for _, u := range []string{
+		"usage: tool [--kind {a,b} [{a,b} ...]]\n\nDo.\n",
+		"usage: tool [--kind {a,b}] name\n",
+		"no usage {a,b} ...",
+	} {
+		if got := UsageSubcommands(u); got != nil {
+			t.Errorf("%q gave %v", u, got)
+		}
+	}
+}
+
+func TestParseGeneralOptionsAreGlobal(t *testing.T) {
+	c := Parse(Page{Path: []string{"create-md"}, Help: "\nUSAGE: tool create-md [OPTION...]\n\nGENERAL OPTIONS:\n  --config-file=..., -c ...\n\nOPTIONS FOR create-md:\n  --max-peers=...\n  --force[=...]\n"})
+	if f := flagNamed(t, c, "--config-file"); !f.Global || f.Short != "-c" {
+		t.Errorf("--config-file = %+v", f)
+	}
+	if f := flagNamed(t, c, "--max-peers"); f.Global {
+		t.Errorf("--max-peers = %+v", f)
+	}
+	flagNamed(t, c, "--force")
+}
+
+func TestParseArgparseVariadicArgument(t *testing.T) {
+	c := Parse(Page{Help: "usage: tool create [-h] [--pool [POOL ...]]\n                   [node_name ...] name\n\npositional arguments:\n  node_name   Nodes\n  name        Name\n"})
+	if len(c.Args) != 2 || !c.Args[0].Variadic || c.Args[1].Variadic {
+		t.Errorf("args = %+v", c.Args)
 	}
 }

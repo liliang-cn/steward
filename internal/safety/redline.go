@@ -61,9 +61,27 @@ func NewFromSpecs(specs []RuleSpec) (*Filter, error) {
 // splitter breaks a shell line into individual commands across ; && || | newlines.
 var splitter = regexp.MustCompile(`(?:&&|\|\||[;|\n])`)
 
+// continuation is a backslash-newline, which a shell removes before it parses
+// the command. Whitespace between the two is accepted: pasted text often has it.
+var continuation = regexp.MustCompile(`\\[ \t\r]*\n`)
+
 // Check evaluates a (possibly multi-command) shell line and returns the first
 // red-line verdict found. Matching is case-insensitive, whitespace-normalized.
+//
+// Text with line continuations is checked twice: as written, and joined the way
+// a shell joins it. Joined alone is not enough, because a backslash that ends a
+// comment does not continue it and the next line still runs.
 func (f *Filter) Check(line string) Verdict {
+	if v := f.check(line); v.Blocked {
+		return v
+	}
+	if joined := continuation.ReplaceAllString(line, ""); joined != line {
+		return f.check(joined)
+	}
+	return Verdict{Blocked: false}
+}
+
+func (f *Filter) check(line string) Verdict {
 	for _, raw := range splitter.Split(line, -1) {
 		cmd := normalize(raw)
 		if cmd == "" {

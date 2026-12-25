@@ -618,7 +618,7 @@ func (s *Server) handleGraphExpand(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAnalyzeLog triages a log. It accepts either a multipart upload (field
-// "log" — a file/dir-archive .tar.gz/.zip/.gz or a plain log) or a JSON body
+// "log" — a file/dir-archive .tar.gz/.tar.xz/.zip/.gz/.xz or a plain log) or a JSON body
 // {"path": "<server-side path>"}. With ?diagnose=true and an LLM configured, it
 // also returns a grounded AI root-cause.
 func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
@@ -640,7 +640,7 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rcleanup()
 
-	rep, err := loganalyze.Analyze(root, s.dom.ErrorPatterns)
+	rep, err := loganalyze.Analyze(root, s.dom.ErrorPatterns, s.dom.SecretPatterns...)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "analyze: "+err.Error())
 		return
@@ -653,20 +653,20 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Query().Get("diagnose") == "true" && s.svc != nil && len(rep.Groups) > 0 {
-		prompt := fmt.Sprintf(
-			"You are triaging a log/diagnostic bundle. Below is a de-duplicated digest of "+
-				"the problems found (most severe first). Use knowledge_search to ground your "+
-				"analysis in the source code and docs. Identify the most likely root cause, "+
-				"explain the evidence, and give safe, ordered recovery steps.\n\n%s",
-			rep.Brief(10))
 		s.mu.Lock()
-		res, derr := s.svc.Run(agents.WithKnowledgeSession(r.Context(), ""), prompt,
-			agent.WithSessionID(agents.EphemeralSessionID()))
+		answer, derr := rep.Diagnose(r.Context(), s.dom.HostPatterns, func(ctx context.Context, prompt string) (string, error) {
+			res, err := s.svc.Run(agents.WithKnowledgeSession(ctx, ""), prompt,
+				agent.WithSessionID(agents.EphemeralSessionID()))
+			if err != nil {
+				return "", err
+			}
+			return res.Text(), nil
+		})
 		s.mu.Unlock()
 		if derr != nil {
 			resp["diagnosis_error"] = derr.Error()
 		} else {
-			resp["diagnosis"] = res.Text()
+			resp["diagnosis"] = answer
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -712,11 +712,14 @@ func (s *Server) resolveLogInput(r *http.Request) (string, func(), error) {
 	return body.Path, noop, nil
 }
 
-// ext returns the archive-relevant extension of a filename (handles .tar.gz).
+// ext returns the archive-relevant extension of a filename (handles .tar.gz and .tar.xz).
 func ext(name string) string {
 	lower := strings.ToLower(name)
 	if strings.HasSuffix(lower, ".tar.gz") {
 		return ".tar.gz"
+	}
+	if strings.HasSuffix(lower, ".tar.xz") {
+		return ".tar.xz"
 	}
 	return filepath.Ext(name)
 }

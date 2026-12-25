@@ -62,6 +62,8 @@ the draft** — especially `[[red_lines]]` (the destructive-command safety wall)
 | `persona` | the agent's system prompt (who it is, how to answer, safety posture) |
 | `entity_types` / `relation_types` | the domain ontology vocabulary. Declare it: `relation_types` is both what extraction may emit and what retrieval traverses, so a domain without one gets a graph whose edges nothing follows |
 | `error_patterns` | regexes (group 1 = message) for log triage |
+| `secret_patterns` | extra secrets to remove from log findings (group 1 = the value); common forms are built in |
+| `host_patterns` | where host names appear in this product's logs (group 1 = the name), so they can be hidden from the model |
 | `[[probes]]` | read-only diagnostic commands the agent may run |
 | `repos` | upstream repos to ingest |
 | `[[red_lines]]` | destructive-command blocks (the deterministic safety wall) |
@@ -262,6 +264,7 @@ make push-db HOST=<host>    # ship a freshly rebuilt knowledge.db
 | `STEWARD_DOMAIN_FILE` | `./domain.toml` | active product config |
 | `STEWARD_LLM_API_KEY` / `_BASE_URL` / `_MODEL` | — / OpenAI / `gpt-4o` | reasoning LLM |
 | `STEWARD_EMB_API_KEY` / `_BASE_URL` / `_MODEL` / `_DIM` | (LLM creds) / `text-embedding-3-small` / 1536 | embedder (must match the index) |
+| `STEWARD_EMBEDDINGS` | `on` | `off` searches by keyword and calls no embedder; a base is built one way or the other |
 | `STEWARD_KNOWLEDGE_DB_PATH` | `./data/knowledge.db` | cortexdb knowledge base |
 | `STEWARD_DB_PATH` | `./data/steward.db` | agent-go session store |
 | `STEWARD_HTTP_ADDR` | `:7634` | serve listen address |

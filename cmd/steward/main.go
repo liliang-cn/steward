@@ -142,9 +142,7 @@ func runAsk(q string) {
 // the built-in seed; with a directory it ingests every *.md file found there.
 func runIngest(dir string) {
 	cfg := config.Load()
-	if cfg.EmbAPIKey == "" {
-		fail("set STEWARD_EMB_API_KEY (or STEWARD_LLM_API_KEY) for embeddings")
-	}
+	requireEmbeddings(cfg)
 	store, err := openKnowledge(cfg)
 	if err != nil {
 		fail("open knowledge: %v", err)
@@ -221,8 +219,11 @@ func runDoctor() {
 	}
 	defer store.Close()
 
-	fmt.Printf("knowledge: %s\nembedder:  %s (%s, dim %d)\n\n",
-		cfg.KnowledgeDBPath, cfg.EmbBaseURL, cfg.EmbModel, cfg.EmbDim)
+	embedder := fmt.Sprintf("%s (%s, dim %d)", cfg.EmbBaseURL, cfg.EmbModel, cfg.EmbDim)
+	if cfg.EmbeddingsOff {
+		embedder = "off (keyword search)"
+	}
+	fmt.Printf("knowledge: %s\nembedder:  %s\n\n", cfg.KnowledgeDBPath, embedder)
 	d := store.Doctor(context.Background(), cfg.EmbBaseURL)
 	if cfg.AlchemyAddr != "" {
 		d.Checks = append(d.Checks, checkAlchemy(cfg))
@@ -346,9 +347,7 @@ func runIngestCLI(args []string) {
 			"       steward ingest-cli --repo drbd-reactor drbd-reactorctl   (links commands to the code graph)")
 	}
 	cfg := config.Load()
-	if cfg.EmbAPIKey == "" {
-		fail("set STEWARD_EMB_API_KEY (or STEWARD_LLM_API_KEY) for embeddings")
-	}
+	requireEmbeddings(cfg)
 	bin, rest := args[0], args[1:]
 	ctx := context.Background()
 
@@ -432,9 +431,7 @@ func runIngestRepo(arg string) {
 		fail("usage: steward ingest-repo <git-url|local-dir>")
 	}
 	cfg := config.Load()
-	if cfg.EmbAPIKey == "" {
-		fail("set STEWARD_EMB_API_KEY (or STEWARD_LLM_API_KEY) for embeddings")
-	}
+	requireEmbeddings(cfg)
 	store, err := openKnowledge(cfg)
 	if err != nil {
 		fail("open knowledge: %v", err)
@@ -525,9 +522,7 @@ func runRefresh(arg string) {
 		fail("usage: steward refresh <git-url|local-dir>")
 	}
 	cfg := config.Load()
-	if cfg.EmbAPIKey == "" {
-		fail("set STEWARD_EMB_API_KEY (or STEWARD_LLM_API_KEY) for embeddings")
-	}
+	requireEmbeddings(cfg)
 	store, err := openKnowledge(cfg)
 	if err != nil {
 		fail("open knowledge: %v", err)
@@ -609,8 +604,7 @@ func runServe(openUI bool) {
 		defer svc.Close()
 	} else {
 		fmt.Fprintln(os.Stderr, "warning: STEWARD_LLM_API_KEY not set — serving search-only (no /ask, /diagnose)")
-		store, err = knowledge.Open(cfg.KnowledgeDBPath, cfg.EmbBaseURL, cfg.EmbAPIKey, cfg.EmbModel, cfg.EmbDim,
-			agents.StoreOptions(dom)...)
+		store, err = agents.OpenStore(cfg, cfg.KnowledgeDBPath, dom)
 		if err != nil {
 			fail("open knowledge: %v", err)
 		}
@@ -722,14 +716,14 @@ func runChat() {
 }
 
 // runAnalyzeLog is the standalone log-triage feature. It accepts any log file, a
-// directory, or an archive (.tar.gz/.tgz/.tar/.zip/.gz), runs a deterministic,
+// directory, or an archive (.tar.gz/.tgz/.tar.xz/.txz/.tar/.zip/.gz/.xz), runs a deterministic,
 // product-agnostic scan (universal severities + the domain's error_patterns), and
 // prints a ranked digest of distinct problems. If an LLM key is configured it then
 // asks the agent for a grounded root-cause + safe remediation (knowledge_search +
 // the red-line wall), using the distilled findings as evidence.
 func runAnalyzeLog(path string) {
 	if strings.TrimSpace(path) == "" {
-		fail("usage: steward analyze-log <log-file|dir|.tar.gz|.zip>")
+		fail("usage: steward analyze-log <log-file|dir|.tar.gz|.tar.xz|.zip>")
 	}
 	cfg := config.Load()
 	dom := loadDomain(cfg)
@@ -741,7 +735,7 @@ func runAnalyzeLog(path string) {
 	defer cleanup()
 
 	fmt.Printf("== analyzing %s ==\n", path)
-	rep, err := loganalyze.Analyze(root, dom.ErrorPatterns)
+	rep, err := loganalyze.Analyze(root, dom.ErrorPatterns, dom.SecretPatterns...)
 	if err != nil {
 		fail("analyze: %v", err)
 	}
@@ -762,16 +756,10 @@ func runAnalyzeLog(path string) {
 	defer svc.Close()
 	defer store.Close()
 
-	prompt := fmt.Sprintf(
-		"You are triaging a log/diagnostic bundle. Below is a de-duplicated digest of "+
-			"the problems found (most severe first). Use knowledge_search to ground your "+
-			"analysis in the source code and docs. Identify the most likely root cause, "+
-			"explain the evidence, and give safe, ordered recovery steps. Never present a "+
-			"destructive command as a runnable one-liner without an explicit confirmation gate.\n\n%s",
-		rep.Brief(10))
-
 	fmt.Println("\n== AI diagnosis (gpt grounded in code + docs) ==")
-	answer, err := svc.Ask(context.Background(), prompt)
+	answer, err := rep.Diagnose(context.Background(), dom.HostPatterns, func(ctx context.Context, prompt string) (string, error) {
+		return svc.Ask(ctx, prompt)
+	})
 	if err != nil {
 		fail("diagnose: %v", err)
 	}
@@ -800,9 +788,7 @@ func runImportGraph(args []string) {
 		repo = repoName(filepath.Dir(path))
 	}
 	cfg := config.Load()
-	if cfg.EmbAPIKey == "" {
-		fail("set STEWARD_EMB_API_KEY (or STEWARD_LLM_API_KEY) for embeddings")
-	}
+	requireEmbeddings(cfg)
 	store, err := openKnowledge(cfg)
 	if err != nil {
 		fail("open knowledge: %v", err)
@@ -822,9 +808,7 @@ func runImportSchema(path string) {
 		fail("usage: steward import-schema <schema.sql>")
 	}
 	cfg := config.Load()
-	if cfg.EmbAPIKey == "" {
-		fail("set STEWARD_EMB_API_KEY (or STEWARD_LLM_API_KEY) for embeddings")
-	}
+	requireEmbeddings(cfg)
 	store, err := openKnowledge(cfg)
 	if err != nil {
 		fail("open knowledge: %v", err)
@@ -844,9 +828,7 @@ func runImportModel(path string) {
 		fail("usage: steward import-model <file.proto|openapi.yaml|*.h|schema.sql>")
 	}
 	cfg := config.Load()
-	if cfg.EmbAPIKey == "" {
-		fail("set STEWARD_EMB_API_KEY (or STEWARD_LLM_API_KEY) for embeddings")
-	}
+	requireEmbeddings(cfg)
 	store, err := openKnowledge(cfg)
 	if err != nil {
 		fail("open knowledge: %v", err)
@@ -866,9 +848,7 @@ func runSalvage(arg string) {
 		fail("usage: steward salvage <repo-dir>   (a repo whose .understand-anything/intermediate exists)")
 	}
 	cfg := config.Load()
-	if cfg.EmbAPIKey == "" {
-		fail("set STEWARD_EMB_API_KEY (or STEWARD_LLM_API_KEY) for embeddings")
-	}
+	requireEmbeddings(cfg)
 	merged, ss, err := salvage.Salvage(arg)
 	if err != nil {
 		fail("salvage: %v", err)
@@ -1018,7 +998,7 @@ usage:
   steward diagnose <symptom>  troubleshoot a cluster symptom
   steward chat                multi-turn conversation (history kept; ReAct tools)
   steward serve               start the HTTP API (STEWARD_HTTP_ADDR, default :7634)
-  steward analyze-log <path>  triage a log file / dir / .tar.gz / .zip, then AI diagnosis
+  steward analyze-log <path>  triage a log file / dir / .tar.gz / .tar.xz / .zip, then AI diagnosis
   steward ingest <dir>        ingest *.md docs from a directory
   steward ingest-repo <url>   one-liner: clone → understand → import (auto-salvages a stall)
   steward purge <document-id> | --prefix <p>   remove a source's chunks and graph nodes
@@ -1059,6 +1039,7 @@ func runDomain() {
 	// the count here next to a suddenly-zero one below is how that gets caught.
 	fmt.Printf("  relation ends : %d\n", len(d.Relations))
 	fmt.Printf("  error patterns: %d\n", len(d.ErrorPatterns))
+	fmt.Printf("  secret/host   : %d/%d patterns\n", len(d.SecretPatterns), len(d.HostPatterns))
 	fmt.Printf("  probes        : %d\n", len(d.Probes))
 	fmt.Printf("  repos         : %d\n", len(d.Repos))
 }
@@ -1093,11 +1074,19 @@ func buildExtractor(cfg config.Config, dom *domain.Domain) knowledge.DocumentExt
 }
 
 func openKnowledge(cfg config.Config) (*knowledge.Store, error) {
-	var opts []knowledge.Option
-	if d, err := domain.Load(cfg.DomainFile); err == nil {
-		opts = agents.StoreOptions(d)
+	d, err := domain.Load(cfg.DomainFile)
+	if err != nil {
+		d = nil // a base can be inspected without its domain
 	}
-	return knowledge.Open(cfg.KnowledgeDBPath, cfg.EmbBaseURL, cfg.EmbAPIKey, cfg.EmbModel, cfg.EmbDim, opts...)
+	return agents.OpenStore(cfg, cfg.KnowledgeDBPath, d)
+}
+
+// requireEmbeddings stops a command that needs the knowledge base when the
+// embedder has no key and embeddings were not turned off.
+func requireEmbeddings(cfg config.Config) {
+	if cfg.EmbAPIKey == "" && !cfg.EmbeddingsOff {
+		fail("set STEWARD_EMB_API_KEY (or STEWARD_LLM_API_KEY) for embeddings, or STEWARD_EMBEDDINGS=off to search by keyword")
+	}
 }
 
 func fail(format string, a ...interface{}) {
@@ -1157,9 +1146,7 @@ func runIngestAPI(args []string) {
 			"  (prefixes are tried in order, narrowest first)")
 	}
 	cfg := config.Load()
-	if cfg.EmbAPIKey == "" {
-		fail("set STEWARD_EMB_API_KEY (or STEWARD_LLM_API_KEY) for embeddings")
-	}
+	requireEmbeddings(cfg)
 	spec, err := apigraph.Load(rest[0])
 	if err != nil {
 		fail("read %s: %v", rest[0], err)

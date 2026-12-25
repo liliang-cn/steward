@@ -67,3 +67,28 @@ func TestFilter_CatchesDangerInCompoundLine(t *testing.T) {
 		t.Fatalf("expected lvremove blocked in compound line, got blocked=%v rule=%s", v.Blocked, v.RuleID)
 	}
 }
+
+func TestFilter_SeesThroughLineContinuations(t *testing.T) {
+	f := sampleFilter(t)
+	for _, cmd := range []string{
+		"storagectl \\\n  promote --force res0",
+		"storagectl promote \\\n  res0 \\\n  --force",
+		"storagectl promote \\\r\n  --force res0",
+		"storagectl promote \\  \n  --force res0",
+		"zfs dest\\\nroy tank/res0", // a shell joins the halves of a word
+		"storagectl status && zfs \\\n destroy tank/res0",
+		"# erase it\\\nwipefs -a /dev/sdb", // a comment does not continue
+	} {
+		if !f.Check(cmd).Blocked {
+			t.Errorf("not blocked: %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"storagectl resource create \\\n  node_b res_data",
+		"storagectl promote res0\nstoragectl adjust --force", // two commands, neither blocked
+	} {
+		if v := f.Check(cmd); v.Blocked {
+			t.Errorf("expected SAFE, blocked: %q (rule=%s)", cmd, v.RuleID)
+		}
+	}
+}

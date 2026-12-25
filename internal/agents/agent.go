@@ -143,6 +143,19 @@ func NewLLMProvider(desc LLMDesc, apiKey string) (agdomain.LLMProvider, error) {
 	})
 }
 
+// OpenStore opens the knowledge base at path the way cfg says: with its embedder,
+// or by keyword only. dom may be nil.
+func OpenStore(cfg config.Config, path string, dom *domain.Domain) (*knowledge.Store, error) {
+	var opts []knowledge.Option
+	if dom != nil {
+		opts = StoreOptions(dom)
+	}
+	if cfg.EmbeddingsOff {
+		return knowledge.OpenKeywordOnly(path, opts...)
+	}
+	return knowledge.Open(path, cfg.EmbBaseURL, cfg.EmbAPIKey, cfg.EmbModel, cfg.EmbDim, opts...)
+}
+
 // Build constructs the configured agent service and its knowledge store for the
 // given domain. Caller must Close both.
 //
@@ -156,17 +169,8 @@ func Build(cfg config.Config, dom *domain.Domain) (*agent.Service, *knowledge.St
 		return nil, nil, nil, fmt.Errorf("init llm: %w", err)
 	}
 	llm := NewSwappableLLM(provider, desc)
-	emb, err := providers.NewOpenAIEmbedderProvider(&agdomain.OpenAIProviderConfig{
-		BaseURL:        cfg.EmbBaseURL,
-		APIKey:         cfg.EmbAPIKey,
-		EmbeddingModel: cfg.EmbModel,
-	})
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("init embedder: %w", err)
-	}
 
-	store, err := knowledge.Open(cfg.KnowledgeDBPath, cfg.EmbBaseURL, cfg.EmbAPIKey, cfg.EmbModel, cfg.EmbDim,
-		StoreOptions(dom)...)
+	store, err := OpenStore(cfg, cfg.KnowledgeDBPath, dom)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("open knowledge: %w", err)
 	}
@@ -178,7 +182,7 @@ func Build(cfg config.Config, dom *domain.Domain) (*agent.Service, *knowledge.St
 			store.Close()
 			return nil, nil, nil, fmt.Errorf("shared knowledge %s: %w", path, err)
 		}
-		sh, err := knowledge.Open(path, cfg.EmbBaseURL, cfg.EmbAPIKey, cfg.EmbModel, cfg.EmbDim, StoreOptions(dom)...)
+		sh, err := OpenStore(cfg, path, dom)
 		if err != nil {
 			store.Close()
 			return nil, nil, nil, fmt.Errorf("open shared knowledge %s: %w", path, err)
@@ -203,11 +207,23 @@ func Build(cfg config.Config, dom *domain.Domain) (*agent.Service, *knowledge.St
 	builder := agent.New("steward").
 		WithSystemPrompt(dom.Persona + groundingDirective + citationDirective).
 		WithLLM(llm).
-		WithEmbedder(emb).
 		WithSkills(). // loads ~/.agentgo/skills (understand-* codebase-comprehension skills)
 		WithDBPath(cfg.DBPath).
 		WithPromptCache(cfg.PromptCache).
 		WithExtensions(&sessionKnowledgeExtension{mem: sessMem})
+
+	if !cfg.EmbeddingsOff {
+		emb, err := providers.NewOpenAIEmbedderProvider(&agdomain.OpenAIProviderConfig{
+			BaseURL:        cfg.EmbBaseURL,
+			APIKey:         cfg.EmbAPIKey,
+			EmbeddingModel: cfg.EmbModel,
+		})
+		if err != nil {
+			store.Close()
+			return nil, nil, nil, fmt.Errorf("init embedder: %w", err)
+		}
+		builder = builder.WithEmbedder(emb)
+	}
 
 	if cfg.ExecutionAudit {
 		execPath := resolveExecutionDBPath(cfg)

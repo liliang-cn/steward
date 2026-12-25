@@ -197,6 +197,9 @@ func flagSpelling(f Flag) string {
 	} else if f.Long == "" {
 		s = f.Short
 	}
+	for _, a := range f.Aliases {
+		s += ", " + a
+	}
 	if f.Value != "" {
 		s += " " + f.Value
 	}

@@ -1,5 +1,5 @@
 // Package loganalyze is a product-agnostic log triage engine. It accepts a single
-// log file, a directory, or an archive (.tar.gz/.tgz/.tar/.zip/.gz), walks every
+// log file, a directory, or an archive (.tar.gz/.tgz/.tar.xz/.txz/.tar/.zip/.gz/.xz), walks every
 // text file inside, and extracts error/warning findings using (a) universal log
 // severity signals and (b) the active domain's error_patterns (from domain.toml).
 // Findings are normalized into signatures and aggregated so the noisy bundle
@@ -14,14 +14,18 @@ import (
 	"archive/zip"
 	"bufio"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+
+	"github.com/ulikunitz/xz"
 
 	"github.com/liliang-cn/steward/internal/textcut"
 )
@@ -35,6 +39,8 @@ type Finding struct {
 	Message   string   // the trigger line (trimmed)
 	Context   []string // following backtrace/continuation lines (best-effort)
 	Source    string   // which detector fired: "domain" or "generic"
+
+	raw string // the whole scrubbed line; Message may be only part of it
 }
 
 // Group is a set of findings sharing a signature (the same underlying problem).
@@ -58,6 +64,7 @@ type Report struct {
 
 const (
 	maxFileBytes = 64 << 20 // skip files larger than 64 MiB
+	maxParallel  = 4        // files scanned at once
 	maxContext   = 8        // backtrace lines captured after a trigger
 	binarySniff  = 8000     // bytes inspected for NUL to detect binary
 )
@@ -66,7 +73,7 @@ const (
 var skipExt = map[string]bool{
 	".db": true, ".mv.db": true, ".sqlite": true, ".png": true, ".jpg": true,
 	".jpeg": true, ".gif": true, ".pdf": true, ".zip": true, ".gz": true,
-	".bz2": true, ".xz": true, ".tar": true, ".tgz": true, ".so": true,
+	".bz2": true, ".xz": true, ".tar": true, ".tgz": true, ".txz": true, ".so": true,
 	".o": true, ".a": true, ".class": true, ".jar": true, ".bin": true,
 	".img": true, ".iso": true, ".pyc": true, ".woff": true, ".woff2": true,
 	".ico": true, ".svg": true,
@@ -77,9 +84,25 @@ var skipExt = map[string]bool{
 // These encode universal log semantics (not a product). Group 1, when present,
 // is treated as the human message; otherwise the whole match is the message.
 var (
-	reFatal = regexp.MustCompile(`(?i)\b(FATAL|CRITICAL|EMERG|ALERT|panic:|kernel BUG|general protection fault|segfault|oom-killer|Out of memory)\b`)
-	reError = regexp.MustCompile(`(?i)(\bERROR\b|\bSEVERE\b|\bfailed\b|\bfailure\b|\bcannot\b|\bunable to\b|[A-Za-z_][A-Za-z0-9_.]*(?:Exception|Error)\b|Traceback \(most recent call last\))`)
+	//
+	// reCrash is what is fatal whatever level the line claims. The bare words
+	// "critical" and "fatal" are only errors: they also occur in prose.
+	reCrash = regexp.MustCompile(`(?i)(\bpanic:|\bkernel BUG\b|\bgeneral protection fault\b|\bsegfault\b|\boom-killer\b|\bOut of memory\b|\bcritical \w+ error\b|\bfatal(?: error)?:)`)
+	reError = regexp.MustCompile(`(?i)(\bERROR\b|\bSEVERE\b|\bfatal\b|\bcritical\b|\bfailed\b|\bfailure\b|\bcannot\b|\bunable to\b|[A-Za-z_][A-Za-z0-9_.]*(?:Exception|Error)\b|Traceback \(most recent call last\))`)
 	reWarn  = regexp.MustCompile(`(?i)\b(WARN|WARNING)\b`)
+
+	// reLevel finds the level a line declares: WARN as a word of its own in
+	// capitals, [warn], level=warn, "level":"warn", or a leading "warning:".
+	reLevel = regexp.MustCompile(`(?:^|[\s\[|<])(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|SEVERE|CRIT|CRITICAL|FATAL|EMERG|ALERT)(?:[\s\]|>:]|$)` +
+		`|\[(trace|debug|info|notice|warn|warning|error|crit|alert|emerg)\]` +
+		`|\b(?i:level|lvl|severity)["']?\s*[=:]\s*["']?([A-Za-z]+)` +
+		`|^\s*(debug|info|notice|warning|error|crit|critical|fatal|alert|emerg):\s`)
+
+	// reSyslogHead is "<time> <host> <program>[<pid>]: ". Group 1 is the program.
+	reSyslogHead = regexp.MustCompile(`^(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+([^\s:\[]+)(?:\[\d+\])?:\s?`)
+
+	// reFrame is one frame of a JVM stack trace. Syslog writes a tab as #011.
+	reFrame = regexp.MustCompile(`^(?:\s|#011)*(?:at\s+[\w.$/<>@-]+\(|\.\.\. \d+ (?:more|common frames))`)
 
 	// reNoise matches generic structured-report scaffolding — banner lines, field
 	// labels, and separators that merely contain the word "error" but carry no
@@ -121,6 +144,7 @@ func Resolve(path string) (root string, cleanup func(), error error) {
 	lower := strings.ToLower(path)
 	switch {
 	case strings.HasSuffix(lower, ".tar.gz"), strings.HasSuffix(lower, ".tgz"),
+		strings.HasSuffix(lower, ".tar.xz"), strings.HasSuffix(lower, ".txz"),
 		strings.HasSuffix(lower, ".tar"):
 		dir, err := os.MkdirTemp("", "oss-log-*")
 		if err != nil {
@@ -141,13 +165,13 @@ func Resolve(path string) (root string, cleanup func(), error error) {
 			return "", noop, err
 		}
 		return dir, func() { os.RemoveAll(dir) }, nil
-	case strings.HasSuffix(lower, ".gz"):
+	case strings.HasSuffix(lower, ".gz"), strings.HasSuffix(lower, ".xz"):
 		dir, err := os.MkdirTemp("", "oss-log-*")
 		if err != nil {
 			return "", noop, err
 		}
-		out := filepath.Join(dir, strings.TrimSuffix(filepath.Base(path), ".gz"))
-		if err := gunzipTo(path, out); err != nil {
+		out := filepath.Join(dir, strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
+		if err := decompressTo(path, out); err != nil {
 			os.RemoveAll(dir)
 			return "", noop, err
 		}
@@ -159,9 +183,20 @@ func Resolve(path string) (root string, cleanup func(), error error) {
 
 // Analyze walks root and returns a ranked report. domainPatterns are the active
 // domain's compiled error_patterns (may be empty); they augment generic detection.
-func Analyze(root string, domainPatterns []*regexp.Regexp) (*Report, error) {
+// Secrets are removed from every finding; domainSecrets adds the product's own
+// patterns (group 1 = the value) to the generic ones.
+func Analyze(root string, domainPatterns []*regexp.Regexp, domainSecrets ...*regexp.Regexp) (*Report, error) {
 	rep := &Report{Root: root}
 	bySig := map[string]*Group{}
+
+	// Files are scanned concurrently and merged in walk order, so the report does
+	// not depend on timing. The limit bounds memory: a file is held whole.
+	type scan struct {
+		findings []Finding
+		ok       bool
+	}
+	var pending []chan scan
+	slots := make(chan struct{}, min(maxParallel, runtime.GOMAXPROCS(0)))
 
 	walk := func(path string, isDir bool, size int64) {
 		if isDir {
@@ -176,30 +211,14 @@ func Analyze(root string, domainPatterns []*regexp.Regexp) (*Report, error) {
 			rep.FilesSkipped++
 			return
 		}
-		findings, ok := scanFile(path, rel, domainPatterns)
-		if !ok {
-			rep.FilesSkipped++
-			return
-		}
-		rep.FilesScanned++
-		for _, f := range findings {
-			rep.Findings++
-			g := bySig[f.Signature]
-			if g == nil {
-				g = &Group{Signature: f.Signature, Severity: f.Severity, Sample: f}
-				bySig[f.Signature] = g
-			}
-			g.Count++
-			if sevRank(f.Severity) < sevRank(g.Severity) {
-				g.Severity = f.Severity // keep the most severe label
-			}
-			if len(f.Context) > len(g.Sample.Context) {
-				g.Sample = f // prefer the richest sample (with backtrace)
-			}
-			if !contains(g.Files, f.File) {
-				g.Files = append(g.Files, f.File)
-			}
-		}
+		result := make(chan scan, 1)
+		pending = append(pending, result)
+		slots <- struct{}{}
+		go func() {
+			defer func() { <-slots }()
+			findings, ok := scanFile(path, rel, domainPatterns, domainSecrets)
+			result <- scan{findings, ok}
+		}()
 	}
 
 	info, err := os.Stat(root)
@@ -219,6 +238,33 @@ func Analyze(root string, domainPatterns []*regexp.Regexp) (*Report, error) {
 		}
 	} else {
 		walk(root, false, info.Size())
+	}
+
+	for _, result := range pending {
+		res := <-result
+		if !res.ok {
+			rep.FilesSkipped++
+			continue
+		}
+		rep.FilesScanned++
+		for _, f := range res.findings {
+			rep.Findings++
+			g := bySig[f.Signature]
+			if g == nil {
+				g = &Group{Signature: f.Signature, Severity: f.Severity, Sample: f}
+				bySig[f.Signature] = g
+			}
+			g.Count++
+			if sevRank(f.Severity) < sevRank(g.Severity) {
+				g.Severity = f.Severity // keep the most severe label
+			}
+			if len(f.Context) > len(g.Sample.Context) {
+				g.Sample = f // prefer the richest sample (with backtrace)
+			}
+			if !contains(g.Files, f.File) {
+				g.Files = append(g.Files, f.File)
+			}
+		}
 	}
 
 	for _, g := range bySig {
@@ -254,7 +300,7 @@ func score(g Group) float64 {
 		s += 60 + float64(len(g.Sample.Context))*3
 	}
 	if g.Sample.Source == "domain" { // matched a product-specific error_pattern
-		s += 40
+		s += 200 // more than a long backtrace and many repeats add to a generic one
 	}
 	s += float64(len(g.Files)) * 5
 	// log-scaled count: 1→0, 10→~23, 100→~46, 15000→~96
@@ -265,48 +311,68 @@ func score(g Group) float64 {
 }
 
 // scanFile reads a text file and extracts findings. Returns ok=false if the file
-// can't be read or sniffs as binary.
-func scanFile(path, rel string, domainPatterns []*regexp.Regexp) ([]Finding, bool) {
+// can't be read or sniffs as binary. A .gz or .xz file, such as a rotated log, is
+// decompressed as it is read; the size limit then applies to its contents.
+func scanFile(path, rel string, domainPatterns, domainSecrets []*regexp.Regexp) ([]Finding, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, false
 	}
 	defer f.Close()
 
-	// binary sniff
-	head := make([]byte, binarySniff)
-	n, _ := io.ReadFull(f, head)
-	if containsNUL(head[:n]) {
+	src, err := decompressor(path, f)
+	if err != nil {
 		return nil, false
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	limited := &io.LimitedReader{R: src, N: maxFileBytes + 1}
+	r := bufio.NewReaderSize(limited, binarySniff)
+	head, _ := r.Peek(binarySniff)
+	if containsNUL(head) {
 		return nil, false
 	}
 
 	var out []Finding
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 256*1024), 4*1024*1024)
 	lines := make([]string, 0, 1024)
 	for sc.Scan() {
 		lines = append(lines, sc.Text())
+	}
+	if limited.N <= 0 {
+		return nil, false // over the limit once decompressed
+	}
+	if err := sc.Err(); err != nil && !errors.Is(err, bufio.ErrTooLong) {
+		return nil, false // corrupt: count it as skipped, not as read
 	}
 	for i, line := range lines {
 		sev, msg, src := classify(line, domainPatterns)
 		if sev == "" {
 			continue
 		}
+		// Scrub the line, not the message: a pattern that keeps only part of a
+		// line can cut off the key that marks the rest as a secret.
+		clean := scrub(line, domainSecrets)
+		if clean != line {
+			if s, m, from := classify(clean, domainPatterns); s != "" {
+				sev, msg, src = s, m, from
+			} else {
+				msg = clean
+			}
+		}
 		fnd := Finding{
 			File: rel, Line: i + 1, Severity: sev,
 			Message: strings.TrimSpace(msg), Source: src,
 			Signature: signature(msg),
+			raw:       clean,
 		}
 		// capture following continuation/backtrace lines as context
 		for j := i + 1; j < len(lines) && j <= i+maxContext; j++ {
 			if strings.TrimSpace(lines[j]) == "" {
 				break
 			}
-			if reCont.MatchString(lines[j]) {
-				fnd.Context = append(fnd.Context, strings.TrimRight(lines[j], " \t"))
+			_, body := splitSyslog(lines[j])
+			if reCont.MatchString(lines[j]) || reFrame.MatchString(body) || strings.HasPrefix(body, "Caused by:") {
+				fnd.Context = append(fnd.Context, scrub(strings.TrimRight(lines[j], " \t"), domainSecrets))
 				continue
 			}
 			break
@@ -331,22 +397,69 @@ func classify(line string, domainPatterns []*regexp.Regexp) (sev, msg, src strin
 	if reNoise.MatchString(line) {
 		return "", "", "" // structured-report scaffolding, not a distinct problem
 	}
-	if m := reFatal.FindString(line); m != "" {
+	switch {
+	case reCrash.MatchString(line):
 		return "FATAL", line, "generic"
+	case reError.MatchString(line):
+		sev = "ERROR"
+	case reWarn.MatchString(line):
+		sev = "WARN"
 	}
-	if m := reError.FindString(line); m != "" {
-		return "ERROR", line, "generic"
+	_, body := splitSyslog(line)
+	if sev != "" && reFrame.MatchString(body) {
+		return "", "", "" // context of the exception above it, not a problem of its own
 	}
-	if m := reWarn.FindString(line); m != "" {
-		return "WARN", line, "generic"
+	switch declared := declaredLevel(body); {
+	case declared == "FATAL":
+		sev = "FATAL"
+	case sev == "ERROR" && declared != "" && declared != "ERROR":
+		sev = "WARN" // the program itself did not call this an error
 	}
-	return "", "", ""
+	if sev == "" {
+		return "", "", ""
+	}
+	return sev, line, "generic"
+}
+
+// declaredLevel is the level the program gave the line: FATAL, ERROR, WARN or
+// INFO (which covers everything lower), or "" when it gave none.
+func declaredLevel(body string) string {
+	m := reLevel.FindStringSubmatch(body)
+	if m == nil {
+		return ""
+	}
+	switch strings.ToUpper(m[1] + m[2] + m[3] + m[4]) {
+	case "FATAL", "CRIT", "CRITICAL", "EMERG", "ALERT", "PANIC":
+		return "FATAL"
+	case "ERROR", "ERR", "SEVERE":
+		return "ERROR"
+	case "WARN", "WARNING":
+		return "WARN"
+	case "TRACE", "DEBUG", "INFO", "NOTICE":
+		return "INFO"
+	}
+	return ""
+}
+
+// splitSyslog separates a syslog header from the message. program is empty and
+// body the whole line when there is no header.
+func splitSyslog(line string) (program, body string) {
+	m := reSyslogHead.FindStringSubmatchIndex(line)
+	if m == nil {
+		return "", line
+	}
+	return line[m[2]:m[3]], line[m[1]:]
 }
 
 // signature normalizes a message so distinct occurrences of the same problem
-// collapse to one group: timestamps, hex/uuid ids, and numbers are masked.
+// collapse to one group: timestamps, hex/uuid ids, and numbers are masked. The
+// host is dropped too: one problem on three nodes is one problem, and Files still
+// says where it was seen.
 func signature(msg string) string {
 	s := strings.TrimSpace(msg)
+	if program, body := splitSyslog(s); program != "" {
+		s = program + ": " + body
+	}
 	s = reSyslogTS.ReplaceAllString(s, "")
 	s = reTimestamp.ReplaceAllString(s, "<ts>")
 	s = reUUID.ReplaceAllString(s, "<uuid>")
@@ -370,7 +483,22 @@ func looksTextual(path string, size int64) bool {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".gz" || ext == ".xz" { // kern.log.1.gz is a log, x.tar.gz is not
+		ext = strings.ToLower(filepath.Ext(strings.TrimSuffix(path, filepath.Ext(path))))
+	}
 	return !skipExt[ext]
+}
+
+// decompressor wraps f according to src's extension; a name with no compression
+// suffix is read as is.
+func decompressor(src string, f io.Reader) (io.Reader, error) {
+	switch strings.ToLower(filepath.Ext(src)) {
+	case ".gz", ".tgz":
+		return gzip.NewReader(f)
+	case ".xz", ".txz":
+		return xz.NewReader(bufio.NewReader(f))
+	}
+	return f, nil
 }
 
 func extractTar(src, dst string) error {
@@ -379,14 +507,9 @@ func extractTar(src, dst string) error {
 		return err
 	}
 	defer f.Close()
-	var r io.Reader = f
-	if strings.HasSuffix(strings.ToLower(src), ".gz") || strings.HasSuffix(strings.ToLower(src), ".tgz") {
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return err
-		}
-		defer gz.Close()
-		r = gz
+	r, err := decompressor(src, f)
+	if err != nil {
+		return err
 	}
 	tr := tar.NewReader(r)
 	for {
@@ -445,23 +568,22 @@ func writeMember(dst, name string, isDir bool, mode os.FileMode, r io.Reader) er
 	return err
 }
 
-func gunzipTo(src, dst string) error {
+func decompressTo(src, dst string) error {
 	f, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	r, err := decompressor(src, f)
 	if err != nil {
 		return err
 	}
-	defer gz.Close()
 	out, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
-	_, err = io.Copy(out, gz)
+	_, err = io.Copy(out, r)
 	return err
 }
 
@@ -470,6 +592,10 @@ func (r *Report) Render(n int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Scanned %d/%d files (%d skipped) — %d findings in %d distinct problems.\n",
 		r.FilesScanned, r.FilesTotal, r.FilesSkipped, r.Findings, len(r.Groups))
+	if r.FilesScanned == 0 {
+		b.WriteString("Nothing was checked: no readable text files found.\n")
+		return b.String()
+	}
 	if len(r.Groups) == 0 {
 		b.WriteString("No errors or warnings detected.\n")
 		return b.String()

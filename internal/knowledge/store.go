@@ -7,12 +7,12 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -111,7 +111,7 @@ func IsCodeDocumentID(docID string) bool {
 // an operations answer surviving a code import.
 func (s *Store) recallBySource(ctx context.Context, query string, topK int) (prose, reference, code []core.ScoredEmbedding, err error) {
 	recall := func(want sourceKind) ([]core.ScoredEmbedding, error) {
-		return s.db.HybridSearchTextWithOptions(ctx, query, cortexdb.TextSearchOptions{
+		return s.searchText(ctx, query, cortexdb.TextSearchOptions{
 			TopK:     topK,
 			Reranker: searchReranker,
 			// Authorize is cortexdb's retrieval-layer predicate: it over-fetches
@@ -128,10 +128,34 @@ func (s *Store) recallBySource(ctx context.Context, query string, topK int) (pro
 	if reference, err = recall(referenceSource); err != nil {
 		return nil, nil, nil, err
 	}
+	reference = dropRepeatedOptions(reference)
 	if code, err = recall(codeSource); err != nil {
 		return nil, nil, nil, err
 	}
 	return prose, reference, code, nil
+}
+
+// repeatedOptionRe is the start of a command-line option's or argument's text
+// (see cligraph), up to where the command it belongs to has been named.
+var repeatedOptionRe = regexp.MustCompile("^(?:Option|Positional argument) of `[^`]*`: ")
+
+// dropRepeatedOptions keeps the best-ranked of options that differ only in the
+// command they belong to. A program that offers one flag on three commands
+// otherwise fills a result with three copies of the same line.
+func dropRepeatedOptions(in []core.ScoredEmbedding) []core.ScoredEmbedding {
+	seen := map[string]bool{}
+	out := make([]core.ScoredEmbedding, 0, len(in))
+	for _, r := range in {
+		if loc := repeatedOptionRe.FindStringIndex(r.Content); loc != nil {
+			key := r.Content[loc[1]:]
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // mergeSources is the result a search returns: prose uncapped, a command-line
@@ -276,8 +300,9 @@ func IngestFailures() (extraction, upsert int64) {
 
 // Store is the GraphRAG knowledge base.
 type Store struct {
-	db *cortexdb.DB
-	tb *cortexdb.GraphRAGToolbox
+	keywordOnly bool // no embedder; see keyword.go
+	db          *cortexdb.DB
+	tb          *cortexdb.GraphRAGToolbox
 
 	// domainEdgeTypes is the ontology vocabulary the active domain declared,
 	// case-widened by caseVariants. Empty when the domain declared none.
@@ -454,17 +479,30 @@ func WithStructuralEdgeTypes(types []string) Option {
 // Open opens (creating if needed) the knowledge DB at path, using the given
 // OpenAI-compatible embedder config.
 func Open(dbPath, embBaseURL, embAPIKey, embModel string, embDim int, opts ...Option) (*Store, error) {
+	return open(dbPath, NewOpenAIEmbedder(embBaseURL, embAPIKey, embModel, embDim), opts...)
+}
+
+// open is Open with the embedder built; nil means keyword search only.
+func open(dbPath string, emb *OpenAIEmbedder, opts ...Option) (*Store, error) {
 	if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
 		}
 	}
-	emb := NewOpenAIEmbedder(embBaseURL, embAPIKey, embModel, embDim)
-	db, err := cortexdb.Open(cortexdb.DefaultConfig(dbPath), cortexdb.WithEmbedder(emb))
+	var dbOpts []cortexdb.Option
+	if emb != nil {
+		dbOpts = append(dbOpts, cortexdb.WithEmbedder(emb))
+	}
+	db, err := cortexdb.Open(cortexdb.DefaultConfig(dbPath), dbOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("open cortexdb: %w", err)
 	}
-	s := &Store{db: db, tb: db.GraphRAGTools()}
+	s := &Store{db: db, tb: db.GraphRAGTools(), keywordOnly: emb == nil}
+	if emb != nil && s.storedDim(context.Background()) == placeholderDim {
+		db.Close()
+		return nil, fmt.Errorf("%w: %s was built without embeddings; keep STEWARD_EMBEDDINGS=off, or build a new base",
+			ErrEmbeddingMismatch, dbPath)
+	}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -1074,7 +1112,7 @@ func (s *Store) QueryGraph(ctx context.Context, query string, topK int) (*GraphV
 	if topK <= 0 {
 		topK = 6
 	}
-	results, err := s.db.HybridSearchText(ctx, query, topK)
+	results, err := s.searchText(ctx, query, cortexdb.TextSearchOptions{TopK: topK})
 	if err != nil {
 		return nil, err
 	}
@@ -1295,7 +1333,7 @@ func (s *Store) IngestSemantic(ctx context.Context, docID, title, content string
 		chunks = append(chunks, Chunk{ID: id, Text: ch})
 		texts[id] = ch
 	}
-	if err := s.db.InsertTextBatch(ctx, texts, map[string]string{"document_id": docID, "title": title}); err != nil {
+	if err := s.insertTexts(ctx, texts, map[string]string{"document_id": docID, "title": title}); err != nil {
 		return fmt.Errorf("embed chunks: %w", err)
 	}
 	// Vectors are stored; bump generation on return so cached queries see both
@@ -1506,7 +1544,7 @@ type GraphRelation struct {
 
 // EmbedText stores one text under id with a semantic vector (no chunking).
 func (s *Store) EmbedText(ctx context.Context, id, text string, meta map[string]string) error {
-	err := s.db.InsertText(ctx, id, text, meta)
+	err := s.insertTexts(ctx, map[string]string{id: text}, meta)
 	if err == nil {
 		s.BumpGeneration()
 	}
@@ -1516,7 +1554,7 @@ func (s *Store) EmbedText(ctx context.Context, id, text string, meta map[string]
 // EmbedBatch stores a batch of id→text in a single embedder call (one HTTP
 // request for the whole batch), sharing meta across the batch.
 func (s *Store) EmbedBatch(ctx context.Context, texts map[string]string, meta map[string]string) error {
-	err := s.db.InsertTextBatch(ctx, texts, meta)
+	err := s.insertTexts(ctx, texts, meta)
 	if err == nil {
 		s.BumpGeneration()
 	}
@@ -1624,17 +1662,10 @@ func (s *Store) Inventory(ctx context.Context) (*Inventory, error) {
 	_ = sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM graph_nodes`).Scan(&inv.Nodes)
 	_ = sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM graph_edges`).Scan(&inv.Edges)
 
-	// cortexdb encodes a vector as an int32 length followed by that many
-	// float32s, so the first four bytes ARE the dimension — read it rather
-	// than deriving it from the blob length, which would be off by the header
-	// and report 769 for a 768-wide index. Reading it back from the index is
-	// the whole point: a mismatch with the configured embedder has no other
-	// symptom than every search quietly returning nothing.
-	var head []byte
-	if err := sqldb.QueryRowContext(ctx,
-		`SELECT SUBSTR(vector, 1, 4) FROM embeddings LIMIT 1`).Scan(&head); err == nil && len(head) == 4 {
-		inv.Dim = int(binary.LittleEndian.Uint32(head))
-	}
+	// Read back from the index rather than taken from the configuration: a
+	// mismatch between the two has no other symptom than every search quietly
+	// returning nothing.
+	inv.Dim = s.storedDim(ctx)
 
 	// Drift is reported, never fatal: an inventory that refuses to answer
 	// because it could not measure drift tells you less than one that answers

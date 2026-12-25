@@ -58,7 +58,7 @@ steward ask <question>       one-shot Q&A (ReAct: probes + knowledge_search)
 steward diagnose <symptom>   same loop, framed for troubleshooting
 steward chat                 multi-turn (history kept across turns)
 steward serve                start the HTTP API (STEWARD_HTTP_ADDR, default :7634)
-steward analyze-log <path>   triage a log file / dir / .tar.gz / .zip, + AI diagnosis
+steward analyze-log <path>   triage a log file / dir / .tar.gz / .tar.xz / .zip, + AI diagnosis
 steward ingest <dir>         ingest *.md docs
 steward ingest-cli [--repo R] <bin>   walk every subcommand's --help into a command reference AND a
                              graph (command → flag / argument / subcommand); with --repo, each
@@ -134,6 +134,17 @@ same provider. What we run:
 ```
 STEWARD_LLM_BASE_URL=https://cpa.superleo.app/v1  STEWARD_LLM_MODEL=gemini-3.8-flash-high
 ```
+
+`STEWARD_EMBEDDINGS=off` runs without an embedder: text is found by keyword, and nothing is
+sent to an embedding service. Commands, states and error strings are found well; a question
+in other words than the document, or in another language, may miss. A knowledge base is built
+one way or the other, so switching means ingesting again.
+
+`steward eval cases.json -retrieval-only -k 5` checks, without calling a model, that search finds
+each question's `expect` text; add `-fail-under 0.8` to use it as a test.
+
+A model that reasons before it answers can spend its whole reply doing so during `ingest`, which is
+slow and may extract nothing. Set `STEWARD_LLM_REASONING_EFFORT=none` for that command.
 
 The embedder used to query must match the one used to build the store (e.g. ollama
 `embeddinggemma`, 768-dim) — so the LLM above can be swapped for another at any
@@ -234,6 +245,7 @@ a.Stream(ctx, question, func(e steward.Event) {
 | `Search(q, k)` | top reranked knowledge chunks (no LLM) |
 | `CheckCommand(cmd)` | run a command through the deterministic red-line wall |
 | `AnalyzeLog(path)` | triage a log file / dir / archive into ranked problems |
+| `DiagnoseLog(ctx, report)` | AI root cause for that report; secrets are removed, and host names and addresses are hidden from the model |
 | `IngestDoc` / `IngestDir` | add docs to the knowledge base (embedded with the configured embedder) |
 | `Refresh(dir)` / `PurgeSource` | re-ingest a source (catches updates + deletions) / remove one |
 | `MCPStatus()` | per-server outcome of mounting `Config.MCPServers` (read-only tools into ReAct) |
