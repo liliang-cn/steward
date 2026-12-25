@@ -264,6 +264,7 @@ make push-db HOST=<host>    # ship a freshly rebuilt knowledge.db
 | `STEWARD_DOMAIN_FILE` | `./domain.toml` | active product config |
 | `STEWARD_LLM_API_KEY` / `_BASE_URL` / `_MODEL` | — / OpenAI / `gpt-4o` | reasoning LLM |
 | `STEWARD_EMB_API_KEY` / `_BASE_URL` / `_MODEL` / `_DIM` | (LLM creds) / `text-embedding-3-small` / 1536 | embedder (must match the index) |
+| `STEWARD_EMBEDDINGS` | `on` | `off` searches by keyword and calls no embedder; a base is built one way or the other |
 | `STEWARD_KNOWLEDGE_DB_PATH` | `./data/knowledge.db` | cortexdb knowledge base |
 | `STEWARD_DB_PATH` | `./data/steward.db` | agent-go session store |
 | `STEWARD_HTTP_ADDR` | `:7634` | serve listen address |

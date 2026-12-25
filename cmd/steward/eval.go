@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -24,10 +26,13 @@ import (
 // answers aren't required — the RAG metrics judge groundedness/relevancy against
 // the retrieved context, not a gold answer.
 type evalCase struct {
-	Name     string            `json:"name"`
-	Question string            `json:"question"`
-	Category string            `json:"category,omitempty"`
-	Meta     map[string]string `json:"meta,omitempty"`
+	Name     string `json:"name"`
+	Question string `json:"question"`
+	Category string `json:"category,omitempty"`
+	// Expect is text that a passage answering the question must contain, any
+	// one of them, ignoring case. Used by -retrieval-only.
+	Expect []string          `json:"expect,omitempty"`
+	Meta   map[string]string `json:"meta,omitempty"`
 }
 
 // runEval runs the agent over a dataset and scores each answer for RAG quality:
@@ -41,6 +46,8 @@ func runEval(args []string) {
 	failUnder := fs.Float64("fail-under", 0, "exit non-zero if any metric's pass-rate is below this (0 = off)")
 	requireProse := fs.Bool("require-prose", false,
 		"fail any case whose category is \"ops\" that retrieved no prose — guards against an imported code graph answering operational questions")
+	retrievalOnly := fs.Bool("retrieval-only", false,
+		"only check that search finds each question's \"expect\" text in its top -k passages; calls no LLM")
 	// flag stops at the first positional, so a leading dataset path would swallow
 	// any flags after it. Pull a leading non-flag arg out first so order is free.
 	dsArg := ""
@@ -54,7 +61,7 @@ func runEval(args []string) {
 	}
 	if dsArg == "" {
 		fail("usage: steward eval <dataset.json> [-k 4] [-out report.json] [-fail-under 0.8]\n" +
-			"  dataset: a JSON array of {name, question, category?, meta?} (or {\"cases\":[...]})")
+			"  dataset: a JSON array of {name, question, category?, expect?, meta?} (or {\"cases\":[...]})")
 	}
 
 	cases := loadEvalDataset(dsArg)
@@ -64,6 +71,25 @@ func runEval(args []string) {
 
 	cfg := config.Load()
 	dom := loadDomain(cfg)
+	if *retrievalOnly {
+		requireEmbeddings(cfg)
+		if _, err := os.Stat(cfg.KnowledgeDBPath); err != nil {
+			fail("knowledge base: %v", err) // opening would create an empty one
+		}
+		store, err := agents.OpenStore(cfg, cfg.KnowledgeDBPath, dom)
+		if err != nil {
+			fail("open knowledge: %v", err)
+		}
+		rate, err := evalRetrieval(context.Background(), os.Stdout, store, cases, *topK)
+		store.Close()
+		if err != nil {
+			fail("%v", err)
+		}
+		if rate < *failUnder {
+			fail("found %.2f of the expected passages, below threshold %.2f", rate, *failUnder)
+		}
+		return
+	}
 	svc, store, _, err := agents.Build(cfg, dom)
 	if err != nil {
 		fail("build agent: %v", err)
@@ -169,6 +195,46 @@ func runEval(args []string) {
 	if report.Failed() {
 		os.Exit(1)
 	}
+}
+
+// evalRetrieval reports, for each case with an Expect, the rank of the first
+// passage holding it, and returns the share of cases that found one.
+func evalRetrieval(ctx context.Context, w io.Writer, store *knowledge.Store, cases []evalCase, topK int) (float64, error) {
+	found, checked := 0, 0
+	for _, c := range cases {
+		if len(c.Expect) == 0 {
+			continue
+		}
+		checked++
+		gr, err := store.SearchGraph(ctx, c.Question, topK)
+		if err != nil {
+			return 0, fmt.Errorf("search %q: %w", c.Question, err)
+		}
+		if rank := expectRank(gr.Hits, c.Expect); rank > 0 {
+			found++
+			fmt.Fprintf(w, "  found at %d  %s\n", rank, c.Question)
+		} else {
+			fmt.Fprintf(w, "  MISSED      %s\n", c.Question)
+		}
+	}
+	if checked == 0 {
+		return 0, errors.New("no case has an \"expect\" to check retrieval against")
+	}
+	fmt.Fprintf(w, "found %d of %d in the top %d\n", found, checked, topK)
+	return float64(found) / float64(checked), nil
+}
+
+// expectRank is the 1-based position of the first hit holding any of expect, or 0.
+func expectRank(hits []knowledge.Hit, expect []string) int {
+	for i, h := range hits {
+		text := strings.ToLower(h.Content)
+		for _, e := range expect {
+			if e != "" && strings.Contains(text, strings.ToLower(e)) {
+				return i + 1
+			}
+		}
+	}
+	return 0
 }
 
 // sourceMix is where one question's retrieved context came from.

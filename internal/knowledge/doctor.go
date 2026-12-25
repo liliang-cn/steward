@@ -242,6 +242,9 @@ func checkProxy(embBaseURL string) Check {
 // endpoint, the credentials and the network path all work.
 func (s *Store) checkEmbedder(ctx context.Context) Check {
 	const name = "embedder reachable"
+	if s.keywordOnly {
+		return Check{Name: name, Status: CheckOK, Detail: "embeddings are off; search is by keyword"}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -292,11 +295,11 @@ func (s *Store) checkRecallDepth(ctx context.Context) Check {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	small, err := s.db.HybridSearchText(ctx, "the", 10)
+	small, err := s.searchText(ctx, "the", cortexdb.TextSearchOptions{TopK: 10})
 	if err != nil {
 		return Check{Name: name, Status: CheckWarn, Detail: "probe failed: " + err.Error()}
 	}
-	large, err := s.db.HybridSearchText(ctx, "the", recallProbeK)
+	large, err := s.searchText(ctx, "the", cortexdb.TextSearchOptions{TopK: recallProbeK})
 	if err != nil {
 		return Check{Name: name, Status: CheckWarn, Detail: "probe failed: " + err.Error()}
 	}

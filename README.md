@@ -135,6 +135,17 @@ same provider. What we run:
 STEWARD_LLM_BASE_URL=https://cpa.superleo.app/v1  STEWARD_LLM_MODEL=gemini-3.8-flash-high
 ```
 
+`STEWARD_EMBEDDINGS=off` runs without an embedder: text is found by keyword, and nothing is
+sent to an embedding service. Commands, states and error strings are found well; a question
+in other words than the document, or in another language, may miss. A knowledge base is built
+one way or the other, so switching means ingesting again.
+
+`steward eval cases.json -retrieval-only -k 5` checks, without calling a model, that search finds
+each question's `expect` text; add `-fail-under 0.8` to use it as a test.
+
+A model that reasons before it answers can spend its whole reply doing so during `ingest`, which is
+slow and may extract nothing. Set `STEWARD_LLM_REASONING_EFFORT=none` for that command.
+
 The embedder used to query must match the one used to build the store (e.g. ollama
 `embeddinggemma`, 768-dim) — so the LLM above can be swapped for another at any
 time, and the embedder cannot.

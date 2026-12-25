@@ -22,6 +22,10 @@ type Config struct {
 	EmbBaseURL string
 	EmbAPIKey  string
 	EmbModel   string
+	// EmbeddingsOff builds and searches the knowledge base by keyword, with no
+	// embedder at all. Explicit, because EmbAPIKey defaults to the LLM's key and
+	// so cannot say that none is wanted.
+	EmbeddingsOff bool
 
 	// On-disk store for the agent's session history.
 	DBPath string
@@ -60,6 +64,7 @@ type Config struct {
 //
 //	STEWARD_LLM_BASE_URL / STEWARD_LLM_API_KEY / STEWARD_LLM_MODEL / STEWARD_LLM_REASONING_EFFORT
 //	STEWARD_EMB_BASE_URL / STEWARD_EMB_API_KEY / STEWARD_EMB_MODEL
+//	STEWARD_EMBEDDINGS (off = keyword search, no embedder)
 //	STEWARD_DB_PATH
 //	STEWARD_ALCHEMY_ADDR / STEWARD_ALCHEMY_TOKEN / STEWARD_ALCHEMY_TLS
 func Load() Config {
@@ -73,6 +78,7 @@ func Load() Config {
 		EmbBaseURL:             env("STEWARD_EMB_BASE_URL", llmBase),
 		EmbAPIKey:              env("STEWARD_EMB_API_KEY", llmKey),
 		EmbModel:               env("STEWARD_EMB_MODEL", "text-embedding-3-small"),
+		EmbeddingsOff:          !envBoolDefault("STEWARD_EMBEDDINGS", true),
 		DBPath:                 env("STEWARD_DB_PATH", "./data/steward.db"),
 		ExecutionDBPath:        Getenv("STEWARD_EXECUTION_DB_PATH"),
 		ExecutionAudit:         envBoolDefault("STEWARD_EXECUTION_AUDIT", true),

@@ -95,6 +95,9 @@ type Config struct {
 	EmbAPIKey  string // STEWARD_EMB_API_KEY (defaults to LLMAPIKey)
 	EmbModel   string // STEWARD_EMB_MODEL (default text-embedding-3-small)
 	EmbDim     int    // STEWARD_EMB_DIM (default 1536) — must match the index
+	// DisableEmbeddings searches the knowledge base by keyword and calls no
+	// embedder (STEWARD_EMBEDDINGS=off). A base is built one way or the other.
+	DisableEmbeddings bool
 
 	KnowledgeDBPath string // STEWARD_KNOWLEDGE_DB_PATH (default ./data/knowledge.db)
 	// SharedKnowledgeDBPaths are read-only knowledge bases searched alongside
@@ -208,6 +211,9 @@ func New(cfg Config) (*Agent, error) {
 	}
 	if cfg.EmbDim != 0 {
 		c.EmbDim = cfg.EmbDim
+	}
+	if cfg.DisableEmbeddings {
+		c.EmbeddingsOff = true
 	}
 	if len(cfg.SharedKnowledgeDBPaths) > 0 {
 		c.SharedKnowledgeDBPaths = cfg.SharedKnowledgeDBPaths
