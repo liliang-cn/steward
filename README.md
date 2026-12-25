@@ -234,6 +234,7 @@ a.Stream(ctx, question, func(e steward.Event) {
 | `Search(q, k)` | top reranked knowledge chunks (no LLM) |
 | `CheckCommand(cmd)` | run a command through the deterministic red-line wall |
 | `AnalyzeLog(path)` | triage a log file / dir / archive into ranked problems |
+| `DiagnoseLog(ctx, report)` | AI root cause for that report; secrets are removed, and host names and addresses are hidden from the model |
 | `IngestDoc` / `IngestDir` | add docs to the knowledge base (embedded with the configured embedder) |
 | `Refresh(dir)` / `PurgeSource` | re-ingest a source (catches updates + deletions) / remove one |
 | `MCPStatus()` | per-server outcome of mounting `Config.MCPServers` (read-only tools into ReAct) |

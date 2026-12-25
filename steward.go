@@ -456,6 +456,20 @@ func (a *Agent) AnalyzeLog(path string) (*LogReport, error) {
 	return loganalyze.Analyze(root, a.dom.ErrorPatterns, a.dom.SecretPatterns...)
 }
 
+// ErrNoFindings is returned by DiagnoseLog for a report with no problems in it.
+// It does not mean the logs are healthy: check LogReport.FilesScanned.
+var ErrNoFindings = loganalyze.ErrNoFindings
+
+// DiagnoseLog asks the model for the root cause of a report from AnalyzeLog and
+// safe recovery steps, grounded in the knowledge base. Only a digest of the
+// highest-ranked problems is sent, not the logs. Secrets are already gone from
+// the report; host names and addresses are sent as placeholders and are back in
+// the answer. Resource names are sent as they are. Like Ask, it is one turn: do
+// not run it alongside another.
+func (a *Agent) DiagnoseLog(ctx context.Context, report *LogReport) (string, error) {
+	return report.Diagnose(ctx, a.dom.HostPatterns, a.Ask)
+}
+
 // ── knowledge-base updates ──
 //
 // New content is embedded with the Agent's configured embedder, so it MUST be the

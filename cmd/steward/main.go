@@ -762,21 +762,14 @@ func runAnalyzeLog(path string) {
 	defer svc.Close()
 	defer store.Close()
 
-	brief, aliases := rep.ForModel(10, dom.HostPatterns)
-	prompt := fmt.Sprintf(
-		"You are triaging a log/diagnostic bundle. Below is a de-duplicated digest of "+
-			"the problems found (most severe first). Use knowledge_search to ground your "+
-			"analysis in the source code and docs. Identify the most likely root cause, "+
-			"explain the evidence, and give safe, ordered recovery steps. Never present a "+
-			"destructive command as a runnable one-liner without an explicit confirmation gate.\n\n%s",
-		brief)
-
 	fmt.Println("\n== AI diagnosis (gpt grounded in code + docs) ==")
-	answer, err := svc.Ask(context.Background(), prompt)
+	answer, err := rep.Diagnose(context.Background(), dom.HostPatterns, func(ctx context.Context, prompt string) (string, error) {
+		return svc.Ask(ctx, prompt)
+	})
 	if err != nil {
 		fail("diagnose: %v", err)
 	}
-	fmt.Println(aliases.Restore(answer))
+	fmt.Println(answer)
 }
 
 // runImportGraph loads an Understand-Anything knowledge-graph.json into cortexdb

@@ -653,21 +653,20 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Query().Get("diagnose") == "true" && s.svc != nil && len(rep.Groups) > 0 {
-		brief, aliases := rep.ForModel(10, s.dom.HostPatterns)
-		prompt := fmt.Sprintf(
-			"You are triaging a log/diagnostic bundle. Below is a de-duplicated digest of "+
-				"the problems found (most severe first). Use knowledge_search to ground your "+
-				"analysis in the source code and docs. Identify the most likely root cause, "+
-				"explain the evidence, and give safe, ordered recovery steps.\n\n%s",
-			brief)
 		s.mu.Lock()
-		res, derr := s.svc.Run(agents.WithKnowledgeSession(r.Context(), ""), prompt,
-			agent.WithSessionID(agents.EphemeralSessionID()))
+		answer, derr := rep.Diagnose(r.Context(), s.dom.HostPatterns, func(ctx context.Context, prompt string) (string, error) {
+			res, err := s.svc.Run(agents.WithKnowledgeSession(ctx, ""), prompt,
+				agent.WithSessionID(agents.EphemeralSessionID()))
+			if err != nil {
+				return "", err
+			}
+			return res.Text(), nil
+		})
 		s.mu.Unlock()
 		if derr != nil {
 			resp["diagnosis_error"] = derr.Error()
 		} else {
-			resp["diagnosis"] = aliases.Restore(res.Text())
+			resp["diagnosis"] = answer
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
