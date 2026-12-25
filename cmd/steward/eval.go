@@ -200,41 +200,30 @@ func runEval(args []string) {
 // evalRetrieval reports, for each case with an Expect, the rank of the first
 // passage holding it, and returns the share of cases that found one.
 func evalRetrieval(ctx context.Context, w io.Writer, store *knowledge.Store, cases []evalCase, topK int) (float64, error) {
-	found, checked := 0, 0
+	var check []knowledge.RetrievalCase
 	for _, c := range cases {
-		if len(c.Expect) == 0 {
-			continue
-		}
-		checked++
-		gr, err := store.SearchGraph(ctx, c.Question, topK)
-		if err != nil {
-			return 0, fmt.Errorf("search %q: %w", c.Question, err)
-		}
-		if rank := expectRank(gr.Hits, c.Expect); rank > 0 {
-			found++
-			fmt.Fprintf(w, "  found at %d  %s\n", rank, c.Question)
-		} else {
-			fmt.Fprintf(w, "  MISSED      %s\n", c.Question)
+		if len(c.Expect) > 0 {
+			check = append(check, knowledge.RetrievalCase{Question: c.Question, Expect: c.Expect})
 		}
 	}
-	if checked == 0 {
+	if len(check) == 0 {
 		return 0, errors.New("no case has an \"expect\" to check retrieval against")
+	}
+	ranks, err := store.CheckRetrieval(ctx, check, topK)
+	if err != nil {
+		return 0, err
+	}
+	found, checked := 0, len(check)
+	for i, rank := range ranks {
+		if rank > 0 {
+			found++
+			fmt.Fprintf(w, "  found at %d  %s\n", rank, check[i].Question)
+		} else {
+			fmt.Fprintf(w, "  MISSED      %s\n", check[i].Question)
+		}
 	}
 	fmt.Fprintf(w, "found %d of %d in the top %d\n", found, checked, topK)
 	return float64(found) / float64(checked), nil
-}
-
-// expectRank is the 1-based position of the first hit holding any of expect, or 0.
-func expectRank(hits []knowledge.Hit, expect []string) int {
-	for i, h := range hits {
-		text := strings.ToLower(h.Content)
-		for _, e := range expect {
-			if e != "" && strings.Contains(text, strings.ToLower(e)) {
-				return i + 1
-			}
-		}
-	}
-	return 0
 }
 
 // sourceMix is where one question's retrieved context came from.

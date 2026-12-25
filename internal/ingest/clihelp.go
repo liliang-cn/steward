@@ -67,7 +67,13 @@ func CLIHelpPages(ctx context.Context, bin string, args ...string) ([]CLIHelpPag
 	if i := strings.LastIndex(name, "/"); i >= 0 {
 		name = name[i+1:]
 	}
+	return helpPages(ctx, name, func(ctx context.Context, path []string) (string, error) {
+		return runHelp(ctx, bin, append(append([]string(nil), args...), path...))
+	})
+}
 
+// helpPages walks the command tree of name, whose pages help returns.
+func helpPages(ctx context.Context, name string, help func(ctx context.Context, path []string) (string, error)) ([]CLIHelpPage, string, CLIHelpStats, error) {
 	var st CLIHelpStats
 	var pages []CLIHelpPage
 	seen := map[string]bool{}
@@ -86,7 +92,7 @@ func CLIHelpPages(ctx context.Context, bin string, args ...string) ([]CLIHelpPag
 			return fmt.Errorf("stopped after %d commands: %q has an implausibly large command tree", maxHelpCommands, name)
 		}
 
-		out, err := runHelp(ctx, bin, append(append([]string(nil), args...), path...))
+		out, err := help(ctx, path)
 		if err != nil {
 			st.Failed = append(st.Failed, key)
 			return nil // one unreachable subcommand must not lose the rest
@@ -115,7 +121,7 @@ func CLIHelpPages(ctx context.Context, bin string, args ...string) ([]CLIHelpPag
 		return nil, "", st, err
 	}
 	if st.Commands == 0 {
-		return nil, "", st, fmt.Errorf("%s produced no help output — is it the right binary?", bin)
+		return nil, "", st, fmt.Errorf("%s produced no help output — is it the right binary?", name)
 	}
 	sort.Strings(st.Failed)
 	return pages, cliHelpHeader(name) + "\n" + strings.Join(sections, "\n"), st, nil

@@ -90,6 +90,10 @@ type Config struct {
 	LLMBaseURL string // STEWARD_LLM_BASE_URL (default https://api.openai.com/v1)
 	LLMAPIKey  string // STEWARD_LLM_API_KEY (required for Ask/Diagnose/Chat/Stream)
 	LLMModel   string // STEWARD_LLM_MODEL (default gpt-4o)
+	// LLMReasoningEffort is sent with every call ("none", "low", …); empty is
+	// STEWARD_LLM_REASONING_EFFORT, and without that nothing is sent. A model
+	// that reasons first can spend a whole ingest reply doing so.
+	LLMReasoningEffort string
 
 	EmbBaseURL string // STEWARD_EMB_BASE_URL (defaults to LLMBaseURL)
 	EmbAPIKey  string // STEWARD_EMB_API_KEY (defaults to LLMAPIKey)
@@ -104,10 +108,14 @@ type Config struct {
 	// KnowledgeDBPath — product knowledge built once and installed as a file.
 	// STEWARD_SHARED_KNOWLEDGE_DBS (comma-separated). Nothing is written to them.
 	SharedKnowledgeDBPaths []string
-	SessionDBPath          string // STEWARD_DB_PATH (default ./data/steward.db)
-	ExecutionDBPath        string // STEWARD_EXECUTION_DB_PATH (default execution.db beside SessionDBPath)
-	DisableExecutionAudit  bool   // disable CortexDB execution-graph run/cost recording
-	DisablePromptCache     bool   // disable explicit prompt-cache breakpoints on LLM calls
+	// ExtractCachePath is where the model's answers about ingested text are kept,
+	// so that they are paid for once: STEWARD_EXTRACT_CACHE (default
+	// extract-cache.db beside the knowledge base; "off" keeps none).
+	ExtractCachePath      string
+	SessionDBPath         string // STEWARD_DB_PATH (default ./data/steward.db)
+	ExecutionDBPath       string // STEWARD_EXECUTION_DB_PATH (default execution.db beside SessionDBPath)
+	DisableExecutionAudit bool   // disable CortexDB execution-graph run/cost recording
+	DisablePromptCache    bool   // disable explicit prompt-cache breakpoints on LLM calls
 
 	// alchemy, the extraction service. With an address, Ingest reads prose
 	// through alchemy: every node and edge carries provenance, and a
@@ -201,6 +209,9 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.LLMModel != "" {
 		c.LLMModel = cfg.LLMModel
 	}
+	if cfg.LLMReasoningEffort != "" {
+		c.LLMReasoningEffort = cfg.LLMReasoningEffort
+	}
 	if cfg.EmbBaseURL != "" {
 		c.EmbBaseURL = cfg.EmbBaseURL
 	}
@@ -218,6 +229,9 @@ func New(cfg Config) (*Agent, error) {
 	}
 	if len(cfg.SharedKnowledgeDBPaths) > 0 {
 		c.SharedKnowledgeDBPaths = cfg.SharedKnowledgeDBPaths
+	}
+	if cfg.ExtractCachePath != "" {
+		c.ExtractCachePath = cfg.ExtractCachePath
 	}
 	if cfg.KnowledgeDBPath != "" {
 		c.KnowledgeDBPath = cfg.KnowledgeDBPath

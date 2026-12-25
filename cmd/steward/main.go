@@ -25,8 +25,6 @@ import (
 	"github.com/liliang-cn/steward/web"
 
 	"github.com/liliang-cn/steward/internal/agents"
-	"github.com/liliang-cn/steward/internal/apigraph"
-	"github.com/liliang-cn/steward/internal/cligraph"
 	"github.com/liliang-cn/steward/internal/config"
 	"github.com/liliang-cn/steward/internal/domain"
 	"github.com/liliang-cn/steward/internal/graphimport"
@@ -394,71 +392,25 @@ func runIngestCLI(args []string) {
 	}
 	cfg := config.Load()
 	requireEmbeddings(cfg)
-	bin, rest := args[0], args[1:]
-	ctx := context.Background()
-
-	pages, doc, st, err := ingest.CLIHelpPages(ctx, bin, rest...)
-	if err != nil {
-		fail("walk %s --help: %v", bin, err)
-	}
-	name := filepath.Base(bin)
-	docID := name + "-help"
-
 	store, err := openKnowledge(cfg)
 	if err != nil {
 		fail("open knowledge: %v", err)
 	}
 	defer store.Close()
 
-	// Purge first: re-running after a CLI change must replace the reference,
-	// not leave the old flags alongside the new ones for retrieval to pick from.
-	if embN, nodeN, perr := store.PurgeSource(ctx, docID, false); perr != nil {
-		fail("purge previous %s: %v", docID, perr)
-	} else if embN > 0 {
-		fmt.Printf("[purge] %s — removed %d chunks, %d graph nodes\n", docID, embN, nodeN)
-	}
-
-	// IngestSemantic rather than IngestDoc: the latter delegates chunking to
-	// cortexdb, which merges several help pages into one ~2800-character chunk.
-	// A chunk holding four commands dilutes each one's terms to a quarter of the
-	// text, and the reference then loses every ranking to the code graph's short,
-	// dense node summaries — measured on a live store, "创建 NFS 网关的命令行参数"
-	// stopped retrieving it at all. One command per chunk is the shape that
-	// answers a question about one command.
-	//
-	// No extractor: a help page is syntax, and entities pulled out of flag lists
-	// are not worth an LLM call apiece.
-	if err := store.IngestSemantic(ctx, docID, name+" command reference", doc, nil); err != nil {
-		fail("ingest %s: %v", docID, err)
-	}
-	fmt.Printf("ingested %s — %d commands into %s\n", docID, st.Commands, cfg.KnowledgeDBPath)
-
-	// The same pages as a graph, filed under the same document so the purge
-	// above replaces both.
-	cmds := make([]cligraph.Command, 0, len(pages))
-	for _, p := range pages {
-		cmds = append(cmds, cligraph.Parse(cligraph.Page{Path: p.Path, Help: p.Help}))
-	}
-	plan := cligraph.Build(name, cmds)
-	plan.CodePath = codePath
-	if repo != "" {
-		fns, ferr := store.CodeFunctions(ctx, repo)
-		if ferr != nil {
-			fail("read code graph %s: %v", repo, ferr)
-		}
-		syms := make([]cligraph.CodeSymbol, 0, len(fns))
-		for _, f := range fns {
-			syms = append(syms, cligraph.CodeSymbol{ID: f.ID, Name: f.Name, FilePath: f.FilePath, Summary: f.Summary, Calls: f.Calls, CallIDs: f.CallIDs})
-		}
-		if unlinked := plan.Link(syms); len(unlinked) > 0 {
-			fmt.Fprintf(os.Stderr, "  %d command(s) not linked to code in %s: %s\n", len(unlinked), repo, strings.Join(unlinked, ", "))
-		}
-	}
-	gst, err := cligraph.Import(ctx, store, plan)
+	bin := args[0]
+	st, err := ingest.CLI(context.Background(), store, bin, ingest.CLIOptions{Args: args[1:], Repo: repo, CodePath: codePath})
 	if err != nil {
-		fail("import %s command graph: %v", name, err)
+		fail("%v", err)
 	}
-	fmt.Printf("graphed %s — %d commands, %d flags, %d arguments, %d linked to code\n", name, gst.Commands, gst.Flags, gst.Args, gst.Links)
+	if st.PurgedChunks > 0 {
+		fmt.Printf("[purge] %s — removed %d chunks, %d graph nodes\n", st.DocumentID, st.PurgedChunks, st.PurgedNodes)
+	}
+	if len(st.Unlinked) > 0 {
+		fmt.Fprintf(os.Stderr, "  %d command(s) not linked to code in %s: %s\n", len(st.Unlinked), repo, strings.Join(st.Unlinked, ", "))
+	}
+	fmt.Printf("ingested %s into %s — %d commands, %d flags, %d arguments, %d linked to code\n",
+		st.DocumentID, cfg.KnowledgeDBPath, st.Commands, st.Flags, st.Args, st.Linked)
 	if len(st.Failed) > 0 {
 		// Named rather than counted: a subcommand that would not run is usually
 		// one that needs an argument, and the operator can tell which.
@@ -1193,68 +1145,27 @@ func runIngestAPI(args []string) {
 	}
 	cfg := config.Load()
 	requireEmbeddings(cfg)
-	spec, err := apigraph.Load(rest[0])
-	if err != nil {
-		fail("read %s: %v", rest[0], err)
-	}
-	if name == "" {
-		name = strings.TrimSuffix(filepath.Base(rest[0]), filepath.Ext(rest[0]))
-		name = strings.TrimSuffix(name, ".swagger")
-	}
-	ctx := context.Background()
 	store, err := openKnowledge(cfg)
 	if err != nil {
 		fail("open knowledge: %v", err)
 	}
 	defer store.Close()
 
-	docID := apigraph.DocID(name)
-	if embN, nodeN, perr := store.PurgeSource(ctx, docID, false); perr != nil {
-		fail("purge previous %s: %v", docID, perr)
-	} else if embN > 0 {
-		fmt.Printf("[purge] %s — removed %d chunks, %d graph nodes\n", docID, embN, nodeN)
-	}
-
-	plan := apigraph.Build(name, spec)
-	if repo != "" {
-		fns, ferr := store.CodeFunctions(ctx, repo)
-		if ferr != nil {
-			fail("read code graph %s: %v", repo, ferr)
-		}
-		syms := make([]apigraph.CodeSymbol, 0, len(fns))
-		for _, f := range fns {
-			syms = append(syms, apigraph.CodeSymbol{ID: f.ID, Name: f.Name, FilePath: f.FilePath, Summary: f.Summary, Calls: f.Calls, CallIDs: f.CallIDs})
-		}
-		var paths []string
-		for _, cp := range strings.Split(codePath, ",") {
-			if cp = strings.TrimSpace(cp); cp != "" {
-				paths = append(paths, cp)
-			}
-		}
-		if unlinked := plan.LinkCode(syms, paths...); len(unlinked) > 0 {
-			fmt.Fprintf(os.Stderr, "  %d of %d operation(s) not linked to code in %s\n", len(unlinked), len(spec.Operations), repo)
-		}
-	}
-	if cli != "" {
-		cmds, cerr := store.CLICommands(ctx, cli)
-		if cerr != nil {
-			fail("read %s command graph: %v", cli, cerr)
-		}
-		if len(cmds) == 0 {
-			fmt.Fprintf(os.Stderr, "  no commands of %s in the knowledge base: run ingest-cli first\n", cli)
-		}
-		in := make([]apigraph.Command, 0, len(cmds))
-		for _, c := range cmds {
-			in = append(in, apigraph.Command{ID: c.ID, Name: c.Name, Path: strings.Fields(strings.TrimPrefix(c.Name, cli))})
-		}
-		plan.LinkCommands(in)
-	}
-	st, err := apigraph.Import(ctx, store, plan)
+	st, err := ingest.API(context.Background(), store, rest[0], ingest.APIOptions{Name: name, Repo: repo, CodePath: codePath, CLI: cli})
 	if err != nil {
-		fail("import %s: %v", name, err)
+		fail("%v", err)
+	}
+	if st.PurgedChunks > 0 {
+		fmt.Printf("[purge] %s — removed %d chunks, %d graph nodes\n", st.Name, st.PurgedChunks, st.PurgedNodes)
+	}
+	if len(st.Unlinked) > 0 {
+		fmt.Fprintf(os.Stderr, "  %d of %d operation(s) not linked to code in %s\n", len(st.Unlinked), st.Operations, repo)
+	}
+	if st.NoCommands {
+		fmt.Fprintf(os.Stderr, "  no commands of %s in the knowledge base: run ingest-cli first\n", cli)
 	}
 	fmt.Printf("graphed %s — %d operations, %d schemas, %d linked to code, %d linked to commands, into %s\n",
-		name, st.Operations, st.Schemas, st.Implemented, st.Commands, cfg.KnowledgeDBPath)
+		st.Name, st.Operations, st.Schemas, st.LinkedToCode, st.Commands, cfg.KnowledgeDBPath)
 }
 
 // runPurge removes sources by document id: one, or every id starting with a
