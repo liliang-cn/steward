@@ -135,7 +135,7 @@ func runAsk(q string) {
 	if err != nil {
 		fail("ask: %v", err)
 	}
-	fmt.Println(answer)
+	fmt.Println(answer + agents.CommandNote(context.Background(), store, answer))
 }
 
 // runIngest loads knowledge into the GraphRAG store. With no argument it ingests
@@ -711,7 +711,7 @@ func runChat() {
 		} else if res.FinalResult != nil {
 			ans = fmt.Sprintf("%v", res.FinalResult)
 		}
-		fmt.Println("\n" + ans)
+		fmt.Println("\n" + ans + agents.CommandNote(chatCtx, store, ans))
 	}
 }
 
@@ -758,7 +758,8 @@ func runAnalyzeLog(path string) {
 
 	fmt.Println("\n== AI diagnosis (gpt grounded in code + docs) ==")
 	answer, err := rep.Diagnose(context.Background(), dom.HostPatterns, func(ctx context.Context, prompt string) (string, error) {
-		return svc.Ask(ctx, prompt)
+		answer, err := svc.Ask(ctx, prompt)
+		return answer + agents.CommandNote(ctx, store, answer), err
 	})
 	if err != nil {
 		fail("diagnose: %v", err)

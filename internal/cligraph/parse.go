@@ -33,6 +33,8 @@ type Command struct {
 	Flags       []Flag
 	Args        []Arg
 	Subcommands []string
+	// SubAliases is the short names the page gives its subcommands, by name.
+	SubAliases map[string][]string
 }
 
 // Flag is one option. Value is the placeholder an option takes ("<delay>",
@@ -176,11 +178,32 @@ func Parse(page Page) Command {
 		}
 		cmd.Subcommands = append(cmd.Subcommands, name)
 	}
-	if len(cmd.Subcommands) == 0 {
-		cmd.Subcommands = UsageSubcommands(page.Help)
+	// argparse's own list is exact; its "subcommands:" section holds prose and the
+	// same list again, which read as names above.
+	if names := UsageSubcommands(page.Help); len(names) > 0 {
+		cmd.Subcommands = names
+	}
+	for _, m := range subAliasRe.FindAllStringSubmatch(page.Help, -1) {
+		for _, s := range cmd.Subcommands {
+			if s != m[1] {
+				continue
+			}
+			for _, a := range strings.Split(m[2], ",") {
+				if a = strings.TrimSpace(a); a != "" && a != s {
+					if cmd.SubAliases == nil {
+						cmd.SubAliases = map[string][]string{}
+					}
+					cmd.SubAliases[s] = append(cmd.SubAliases[s], a)
+				}
+			}
+			break
+		}
 	}
 	return cmd
 }
+
+// subAliasRe is argparse's "name (alias, alias)" in a list of subcommands.
+var subAliasRe = regexp.MustCompile(`(?m)^[ \t]+(?:- )?([A-Za-z][\w-]*) \(([\w-]+(?:, ?[\w-]+)*)\)(?:[ \t]{2,}.*)?$`)
 
 func startsIndented(line string) bool {
 	return strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")

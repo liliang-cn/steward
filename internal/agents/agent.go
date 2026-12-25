@@ -260,6 +260,7 @@ func Build(cfg config.Config, dom *domain.Domain) (*agent.Service, *knowledge.St
 	registerKnowledgeSearch(svc, store, kbCache, sessMem)
 	registerGraphWalk(svc, store, dom.RelationTypes, kbCache, sessMem)
 	registerSafetyLint(svc, filter)
+	registerCommandLint(svc, store)
 	registerSuggestAction(svc, filter)
 	return svc, store, llm, nil
 }

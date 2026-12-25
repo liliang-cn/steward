@@ -379,7 +379,8 @@ func (a *Agent) Ask(ctx context.Context, question string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return res.Text(), nil
+	answer := res.Text()
+	return answer + agents.CommandNote(ctx, a.store, answer), nil
 }
 
 // Diagnose is Ask framed for troubleshooting a symptom.
@@ -436,7 +437,8 @@ func (a *Agent) Chat(ctx context.Context, sessionID, message string) (string, er
 	if err != nil {
 		return "", err
 	}
-	return res.Text(), nil
+	answer := res.Text()
+	return answer + agents.CommandNote(ctx, a.store, answer), nil
 }
 
 // Search returns the top reranked knowledge chunks for a query (no LLM call).
@@ -730,7 +732,16 @@ func (a *Agent) Stream(ctx context.Context, sessionID, question string, on func(
 			if dbg {
 				log.Printf("[steward]   ■ complete: answer (%d chars): %q", len([]rune(final)), truncate(final, 200))
 			}
+		case agent.EventTypeTombstone:
+			// The draft emitted so far was turned down and is being written again.
+			if ev.DebugType == agent.TombstoneRetry && streamed {
+				streamed, full = false, ""
+				on(Event{Kind: EventReset})
+			}
 		case agent.EventTypeError:
+			if ev.DebugType == "lint_retry" { // the answer is being corrected, not failing
+				continue
+			}
 			if strings.Contains(ev.Content, "compaction") { // internal, non-fatal
 				continue
 			}
@@ -771,6 +782,10 @@ func (a *Agent) Stream(ctx context.Context, sessionID, question string, on func(
 	if foot := cite.Footer(full, sources); foot != "" {
 		full += foot
 		on(Event{Kind: EventText, Text: foot})
+	}
+	if note := agents.CommandNote(ctx, a.store, full); note != "" {
+		full += note
+		on(Event{Kind: EventText, Text: note})
 	}
 	if dbg {
 		log.Printf("[steward] ◀ turn done: tool_calls=%d tool_results=%d suggestions=%d text_deltas=%d sources=%d answer_len=%d",

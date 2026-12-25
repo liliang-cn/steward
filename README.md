@@ -64,6 +64,9 @@ steward ingest-cli [--repo R] <bin>   walk every subcommand's --help into a comm
                              graph (command → flag / argument / subcommand); with --repo, each
                              command is linked to the function in R's code graph that implements it
                              (--code-path <prefix>[,…] when that code is not named for the binary)
+                             Commands in answers are then checked against it: one with a
+                             made-up subcommand or option goes back to the model once,
+                             and is marked with a warning if it is still there
 steward purge <id> | --prefix <p>  remove a source (its chunks and graph nodes) from the knowledge base
 steward ingest-api [--repo R [--code-path D]] [--cli BIN] <spec>   an OpenAPI 3 / Swagger 2 spec as a
                              graph: each operation (method, path, parameters, body and response
@@ -88,7 +91,8 @@ A thin JSON layer over the same agent + knowledge store. Address via `STEWARD_HT
 GET  /healthz                     status + loaded domain
 POST /ask            {question}                  → {answer}        (one-shot)
 POST /chat           {session_id?, message}      → {session_id, answer}  (multi-turn; history persisted)
-POST /ask/stream     {question} or ?q=           → SSE token stream (falls back to one chunk)
+POST /ask/stream     {question} or ?q=           → SSE token stream (falls back to one chunk);
+                                                   on `event: reset`, clear the text shown so far
 POST /diagnose       {question}                  → {answer}        (troubleshooting framing)
 POST /search         {query, top_k}              → {hits}
 POST /search-graph   {query, top_k}              → {hits, related_via_graph}

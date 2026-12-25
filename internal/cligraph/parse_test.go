@@ -189,3 +189,26 @@ func TestParseArgparseVariadicArgument(t *testing.T) {
 		t.Errorf("args = %+v", c.Args)
 	}
 }
+
+func TestParseArgparseSubcommandSection(t *testing.T) {
+	c := Parse(Page{Help: `usage: pool [-h] {node, node-group, list-commands} ...
+
+options:
+  -h, --help            show this help message and exit
+
+subcommands:
+  valid subcommands
+
+  {node, node-group, list-commands}
+                        Use the list command for an overview
+    node (n)            Node subcommands
+    node-group (ng, grp)
+                        Node group subcommands
+`})
+	if got := strings.Join(c.Subcommands, " "); got != "node node-group list-commands" {
+		t.Errorf("subcommands = %q", got)
+	}
+	if want := map[string][]string{"node": {"n"}, "node-group": {"ng", "grp"}}; !reflect.DeepEqual(c.SubAliases, want) {
+		t.Errorf("aliases = %v", c.SubAliases)
+	}
+}
