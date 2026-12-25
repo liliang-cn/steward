@@ -301,6 +301,10 @@ a.Stream(ctx, question, func(e steward.Event) {
 | `AnalyzeLog(path)` | triage a log file / dir / archive into ranked problems |
 | `DiagnoseLog(ctx, report)` | AI root cause for that report; secrets are removed, and host names and addresses are hidden from the model |
 | `IngestDoc` / `IngestDir` | add docs to the knowledge base (embedded with the configured embedder) |
+| `Sync(dir)` | ingest only what is new or changed in a directory of *.md docs, and remove what was deleted |
+| `IngestCLI` / `IngestAPI` | a command line's help (run or saved) / an OpenAPI file, as a reference and a graph |
+| `ResolveSpellings` / `ApplyMerges` | find entities spelled several ways / make approved merges again in a new base |
+| `CheckRetrieval(cases)` | does search find the passages it should; no LLM |
 | `Refresh(dir)` / `PurgeSource` | re-ingest a source (catches updates + deletions) / remove one |
 | `MCPStatus()` | per-server outcome of mounting `Config.MCPServers` (read-only tools into ReAct) |
 

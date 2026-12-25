@@ -124,3 +124,18 @@ func (s *Store) ApplyMerges(ctx context.Context, groups []SpellingGroup, dryRun 
 	}
 	return out, skipped, nil
 }
+
+// RetypeEntity changes the type of the entity called name from one to another,
+// and reports whether there was one.
+func (s *Store) RetypeEntity(ctx context.Context, name, from, to string) (bool, error) {
+	res, err := s.db.SQL().ExecContext(ctx,
+		`UPDATE graph_nodes SET node_type = ? WHERE content = ? AND node_type = ?`, to, name, from)
+	if err != nil {
+		return false, fmt.Errorf("retype %q: %w", name, err)
+	}
+	n, err := res.RowsAffected()
+	if n > 0 {
+		s.BumpGeneration()
+	}
+	return n > 0, err
+}
