@@ -51,8 +51,7 @@ export function Search() {
       <div key={asked} className="mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div className="mx-auto max-w-[56rem] space-y-8 px-4 pb-8 md:px-6">
           {error && <p role="alert" className="text-destructive">{error}</p>}
-          {!asked && !error && <p className="text-[15px] text-muted-foreground">Finds passages by their words, without AI. Use the exact command, option or message you are looking for.</p>}
-          {asked && hits.length === 0 && <p className="text-[15px] text-muted-foreground">Nothing found for “{asked}”. Try fewer or other words.</p>}
+          {asked && hits.length === 0 && <p className="text-[15px] text-muted-foreground">Nothing found for “{asked}”.</p>}
 
           {hits.length > 0 && (
             <ol className="divide-y divide-border">

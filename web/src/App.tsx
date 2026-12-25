@@ -201,7 +201,6 @@ export default function App() {
         {status && <p role="status" className="border-b border-border bg-card px-4 py-2 text-center text-sm text-destructive">{status}</p>}
         <div className="relative min-h-0 flex-1">
           {pane("chat", <Chat
-              title={title}
               names={names}
               systems={systems}
               about={systems.some((s) => s.id === about) ? about : ""}

@@ -72,7 +72,7 @@ function All({ active, names, onSelect, onChanged }: { active: boolean; names: S
       {!list && !error && <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />}
       {list && list.length === 0 && (
         <p className="max-w-[36rem] text-[15px] leading-relaxed text-muted-foreground">
-          Nothing is saved yet. Add a {names.singular} to keep its setup, topology and notes. Everyone who signs in sees it.
+          Nothing is saved yet.
         </p>
       )}
       {list && list.length > 0 && (
@@ -167,14 +167,7 @@ function One({ active, id, names, onBack, onChanged, onAsk }: { active: boolean;
 
       {!sum.known && !sum.connected && (
         <section className="space-y-6">
-          <div>
-            <h3 className="text-lg font-semibold">Record its setup</h3>
-            <p className="mt-1 max-w-[36rem] text-[15px] leading-relaxed text-muted-foreground">
-              {d.may_connect
-                ? "Connect it, and its setup and topology are read now and checked every day. If it cannot be reached from here, describe it in chat."
-                : "Describe it in chat: the assistant asks for what it needs and saves your answers. An admin can connect it for a daily check."}
-            </p>
-          </div>
+          <h3 className="text-lg font-semibold">Record its setup</h3>
           {d.may_connect && <Connection d={d} onDone={(n) => { setD(n); onChanged(); }} />}
           <Button
             type="button"
@@ -326,8 +319,7 @@ function Notes({ d, busy, run }: { d: Detail; busy: boolean; run: (what: string,
   const notes = d.system.notes || [];
   return (
     <section>
-      <h3 className="mb-1 text-lg font-semibold">Notes</h3>
-      <p className="mb-3 text-sm text-muted-foreground">What you tell the assistant in a chat about it is saved here too.</p>
+      <h3 className="mb-3 text-lg font-semibold">Notes</h3>
       {notes.length > 0 && (
         <ul className="mb-3 divide-y divide-border border-y border-border">
           {notes.map((n) => (

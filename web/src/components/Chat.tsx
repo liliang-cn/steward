@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Check, ChevronRight, FileText, Loader2, Paperclip, Square, SquarePen, X } from "lucide-react";
+import { ArrowUp, Check, ChevronRight, FileText, Loader2, Paperclip, Square, SquarePen, X, ChevronDown, Server } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/primitives";
 import { LogReport, type Report } from "@/components/LogReport";
@@ -105,7 +105,6 @@ function Files({ list, onRemove }: { list: Attachment[]; onRemove?: (a: Attachme
 }
 
 type Props = {
-  title: string;
   names: SystemNames | null; // of the systems a chat can be about; null when there are none
   systems: Summary[];
   about: string;
@@ -116,7 +115,7 @@ type Props = {
 
 const ADD = "+add";
 
-export function Chat({ title, names, systems, about, onAbout, onAdd, starter }: Props) {
+export function Chat({ names, systems, about, onAbout, onAdd, starter }: Props) {
   const sid = useRef(load(SESSION) || newSession());
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
@@ -338,9 +337,6 @@ export function Chat({ title, names, systems, about, onAbout, onAdd, starter }: 
         {messages.length === 0 ? (
           <div className="mx-auto flex h-full max-w-[46rem] flex-col justify-end px-4 pb-6 md:justify-center md:px-6">
             <h2 className="text-balance text-2xl font-semibold tracking-tight md:text-[28px]">What do you need to find out?</h2>
-            <p className="mt-2 max-w-[34rem] text-[15px] leading-relaxed text-muted-foreground">
-              {title} answers from the documentation it was given and names its sources. Follow-up questions remember this chat.
-            </p>
             <Button type="button" variant="outline" onClick={() => fileRef.current?.click()} className="mt-5 self-start">
               <Paperclip className="h-4 w-4" /> Analyze a log or support bundle
             </Button>
@@ -395,36 +391,12 @@ export function Chat({ title, names, systems, about, onAbout, onAdd, starter }: 
         }}
         className="mx-auto w-full max-w-[46rem] shrink-0 space-y-2 px-3 pb-3 pt-1 md:px-6 md:pb-6"
       >
-        {names && (
-          <div className="flex items-center gap-2 text-sm">
-            <label htmlFor="chat-system" className="shrink-0 text-muted-foreground">About</label>
-            <select
-              id="chat-system"
-              value={about}
-              disabled={busy}
-              onChange={(e) => choose(e.target.value)}
-              className="h-9 min-w-0 max-w-[18rem] rounded-md border border-input bg-card px-2 text-base disabled:opacity-50 md:text-sm"
-            >
-              <option value="">no {names.singular}</option>
-              {systems.map((s) => (
-                <option key={s.id} value={s.id}>{s.name}</option>
-              ))}
-              {onAdd && <option value={ADD}>Add a {names.singular}…</option>}
-            </select>
-          </div>
-        )}
         {files.length > 0 && <Files list={files} onRemove={remove} />}
         {files.some((a) => a.preview) && (
           <p className="text-[13px] text-muted-foreground">Pictures go to the AI service as they are, with any names in them. Names in logs are hidden.</p>
         )}
         {fileError && <p role="alert" className="text-sm text-destructive">{fileError}</p>}
-        <div className="flex items-end gap-2">
-        {messages.length > 0 && (
-          <Button type="button" variant="outline" size="icon" disabled={busy} onClick={() => startOver()} aria-label="New chat" title="New chat" className="mb-[3px] md:mb-[5px]">
-            <SquarePen className="h-[18px] w-[18px]" />
-          </Button>
-        )}
-        <div className="flex min-w-0 flex-1 items-end rounded-lg border border-input bg-card p-[2px] focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
+        <div className="rounded-xl border border-input bg-card p-1.5 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
           <input
             ref={fileRef}
             type="file"
@@ -436,9 +408,6 @@ export function Chat({ title, names, systems, about, onAbout, onAdd, starter }: 
               add(list);
             }}
           />
-          <Button type="button" variant="ghost" size="icon" disabled={files.length >= MAX_FILES} onClick={() => fileRef.current?.click()} aria-label="Attach a log or a picture" title="Attach a log or a picture">
-            <Paperclip className="h-[18px] w-[18px]" />
-          </Button>
           <Textarea
             ref={inputRef}
             value={input}
@@ -453,18 +422,57 @@ export function Chat({ title, names, systems, about, onAbout, onAdd, starter }: 
             aria-label="Your question"
             placeholder="Ask a question"
             rows={1}
-            className="max-h-40 pl-1 focus-visible:outline-none"
+            className="block max-h-40 w-full px-2.5 focus-visible:outline-none"
           />
-          {busy ? (
-            <Button type="button" variant="ghost" size="icon" onClick={() => abort.current?.abort()} aria-label="Stop" title="Stop">
-              <Square className="h-4 w-4 fill-current" />
+          <div className="flex items-center gap-0.5">
+            {messages.length > 0 && (
+              <Button type="button" variant="ghost" size="icon" disabled={busy} onClick={() => startOver()} aria-label="New chat" title="New chat" className="shrink-0">
+                <SquarePen className="h-[18px] w-[18px]" />
+              </Button>
+            )}
+            <Button type="button" variant="ghost" size="icon" disabled={files.length >= MAX_FILES} onClick={() => fileRef.current?.click()} aria-label="Attach a log or a picture" title="Attach a log or a picture" className="shrink-0">
+              <Paperclip className="h-[18px] w-[18px]" />
             </Button>
-          ) : (
-            <Button type="submit" size="icon" disabled={!input.trim() && !files.length} aria-label="Send" title="Send">
-              <ArrowUp className="h-5 w-5" />
-            </Button>
-          )}
-        </div>
+            {names && (
+              // The browser's own list, which works everywhere, under a button that looks like the others.
+              <div
+                className={cn(
+                  "relative flex h-9 min-w-0 items-center gap-1.5 rounded-md px-2.5 text-sm font-medium focus-within:ring-2 focus-within:ring-ring",
+                  about ? "bg-secondary text-foreground" : "text-muted-foreground",
+                  busy ? "opacity-50" : "hover:bg-secondary hover:text-foreground",
+                )}
+              >
+                <Server className={cn("h-4 w-4 shrink-0", about && "text-primary")} />
+                <span className="truncate">{systems.find((s) => s.id === about)?.name || `Choose a ${names.singular}`}</span>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                <select
+                  id="chat-system"
+                  aria-label={`The ${names.singular} this chat is about`}
+                  title={`The ${names.singular} this chat is about`}
+                  value={about}
+                  disabled={busy}
+                  onChange={(e) => choose(e.target.value)}
+                  className="absolute inset-0 h-full w-full cursor-pointer appearance-none text-base opacity-0 disabled:cursor-default md:text-sm"
+                >
+                  <option value="">No {names.singular}</option>
+                  {systems.map((s) => (
+                    <option key={s.id} value={s.id}>{s.name}</option>
+                  ))}
+                  {onAdd && <option value={ADD}>Add a {names.singular}…</option>}
+                </select>
+              </div>
+            )}
+            <span className="flex-1" />
+            {busy ? (
+              <Button type="button" variant="ghost" size="icon" onClick={() => abort.current?.abort()} aria-label="Stop" title="Stop" className="shrink-0">
+                <Square className="h-4 w-4 fill-current" />
+              </Button>
+            ) : (
+              <Button type="submit" size="icon" disabled={!input.trim() && !files.length} aria-label="Send" title="Send" className="shrink-0">
+                <ArrowUp className="h-5 w-5" />
+              </Button>
+            )}
+          </div>
         </div>
       </form>
     </div>

@@ -78,11 +78,9 @@ export function Settings({ onSaved }: { onSaved: () => void }) {
   return (
     <div className="h-full overflow-y-auto overscroll-contain">
       <form onSubmit={save} autoComplete="off" className="mx-auto max-w-[36rem] space-y-10 px-4 py-6 md:px-6 md:py-8">
-        <p className="text-[15px] text-muted-foreground">Changes here apply to everyone who signs in.</p>
-
         <section className="space-y-5">
           <h2 className="text-lg font-semibold">Name</h2>
-          <Field id="set-title" label="Name on the page" hint="Shown at the top of the page and in the browser tab.">
+          <Field id="set-title" label="Name on the page">
             <Input id="set-title" aria-describedby="set-title-hint" value={form.title} onChange={edit("title")} maxLength={60} required />
           </Field>
         </section>
