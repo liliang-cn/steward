@@ -29,6 +29,7 @@ import (
 	"github.com/liliang-cn/steward/internal/domain"
 	"github.com/liliang-cn/steward/internal/knowledge"
 	"github.com/liliang-cn/steward/internal/loganalyze"
+	"github.com/liliang-cn/steward/internal/systems"
 	"github.com/liliang-cn/steward/internal/textcut"
 )
 
@@ -74,6 +75,8 @@ type Options struct {
 	// Settings serves /settings, for those MayConfigure names.
 	Settings     http.Handler
 	MayConfigure func(*http.Request) bool
+	// Systems serves /systems and lets a chat be about one of them.
+	Systems *systems.Store
 }
 
 // New builds a Server. Pass svc=nil for a search-only (no-LLM) deployment.
@@ -179,6 +182,9 @@ func (s *Server) Routes() http.Handler {
 	if s.opts.Settings != nil {
 		api.Handle("/settings", s.opts.Settings)
 	}
+	if s.opts.Systems != nil {
+		s.systemRoutes(api)
+	}
 	if s.opts.Runs {
 		api.HandleFunc("/runs", s.handleRuns)
 		api.HandleFunc("/runs/stats", s.handleRunsStats)
@@ -223,6 +229,10 @@ func spaHandler(fsys fs.FS) http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	var sys map[string]string
+	if o := s.opts.Systems; o != nil {
+		sys = map[string]string{"label": o.Label(), "singular": o.Singular()}
+	}
 	title := s.dom.Title
 	if s.opts.Title != nil {
 		title = s.opts.Title()
@@ -236,7 +246,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"user":   s.user(r),
 
 		"sign_out": s.opts.SignOut,
-		"settings": s.opts.MayConfigure != nil && s.opts.MayConfigure(r),
+		"settings": s.opts.Settings != nil && s.mayConfigure(r),
+		"systems":  sys,
 	})
 }
 
@@ -381,6 +392,7 @@ type aiChatBody struct {
 	} `json:"messages"`
 	Message   string `json:"message"`
 	SessionID string `json:"session_id"`
+	System    string `json:"system"` // id of the one the chat is about
 }
 
 // handleChatStream is /chat for the Vercel AI SDK: it accepts the SDK's
@@ -410,8 +422,9 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body.Message, body.SessionID = r.FormValue("message"), r.FormValue("session_id")
+		body.System = r.FormValue("system")
 		if strings.TrimSpace(body.Message) == "" && len(files) > 0 {
-			body.Message = "What does the attachment show, and what should I do about it?"
+			body.Message = "What is the most likely cause of the problems in the attachment? Give the evidence, and safe recovery steps in order."
 		}
 	} else if !readJSON(w, r, &body) {
 		return
@@ -440,7 +453,14 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	at, code, err := s.attach(r.Context(), own, userMsg, files)
+	named := false // the question itself says which system it is about
+	if s.opts.Systems == nil {
+		body.System = ""
+	} else if c := s.chats.get(own); body.System == "" && (c == nil || c.system == "") {
+		body.System = s.opts.Systems.Named(userMsg)
+		named = body.System != ""
+	}
+	at, code, err := s.attach(r.Context(), own, userMsg, body.System, files)
 	if err != nil {
 		writeErr(w, code, err.Error())
 		return
@@ -467,7 +487,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	// chunks so the client still sees a progressive reveal.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	events, err := s.svc.RunStreamWithOptions(agents.WithKnowledgeSession(r.Context(), own), message, agent.WithSessionID(own), agent.WithInputParts(at.images...))
+	ctx, saved := s.withSystem(agents.WithKnowledgeSession(r.Context(), own), body.System, s.user(r), at.names)
+	events, err := s.svc.RunStreamWithOptions(ctx, message, agent.WithSessionID(own), agent.WithInputParts(at.images...))
 	if err != nil {
 		frame(map[string]any{"t": "error", "d": err.Error()})
 		frame(map[string]any{"t": "done"})
@@ -485,19 +506,31 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			frame(map[string]any{"t": "text", "d": d})
 		}
 	}
+	for _, rep := range at.reports {
+		frame(map[string]any{"t": "report", "report": rep})
+	}
+	if named {
+		frame(map[string]any{"t": "about", "id": body.System})
+	}
+	showSaved := func() {
+		for _, n := range saved.take() {
+			frame(map[string]any{"t": "saved", "id": n.ID, "d": n.Text})
+		}
+	}
 	for ev := range events {
+		showSaved()
 		switch ev.Type {
 		case agent.EventTypePartial:
 			show(names.Add(ev.Content))
 		case agent.EventTypeToolCall:
 			// task_complete is the internal answer-delivery sentinel (its args carry
 			// the whole answer); don't surface it as a tool.
-			if ev.ToolName == "task_complete" {
+			if ev.ToolName == "task_complete" || ev.ToolName == agents.SaveNoteToolName {
 				continue
 			}
 			frame(map[string]any{"t": "tool", "name": ev.ToolName, "args": restoreArgs(at.names, ev.ToolArgs)})
 		case agent.EventTypeToolResult:
-			if ev.ToolName == "task_complete" {
+			if ev.ToolName == "task_complete" || ev.ToolName == agents.SaveNoteToolName {
 				continue
 			}
 			if ev.ToolName == "knowledge_search" {
@@ -527,6 +560,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			frame(map[string]any{"t": "error", "d": ev.Content})
 		}
 	}
+	showSaved()
 	show(names.Flush())
 	// The authoritative answer is the EventTypeComplete payload. When the model
 	// streamed only a preamble ("Let me check…") as partials and then delivered the

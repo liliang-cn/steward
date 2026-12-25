@@ -2,14 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowUp, Check, ChevronRight, FileText, Loader2, Paperclip, Square, SquarePen, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/primitives";
+import { LogReport, type Report } from "@/components/LogReport";
 import { Markdown } from "@/components/Markdown";
 import { api, apiError } from "@/lib/api";
 import { MAX_FILES, prepare, release, type Attachment } from "@/lib/attach";
 import { load, store } from "@/lib/store";
+import { call, type Summary, type SystemNames } from "@/lib/systems";
 import { cn } from "@/lib/utils";
 
 type Tool = { name: string; args?: Record<string, unknown>; done: boolean; count: number };
-type Msg = { role: "user" | "assistant"; content: string; tools: Tool[]; files?: Attachment[]; error?: string };
+type Msg = { role: "user" | "assistant"; content: string; tools: Tool[]; files?: Attachment[]; saved?: Saved[]; reports?: Report[]; system?: string; error?: string };
+type Saved = { id: string; text: string; undone?: boolean };
 
 const SESSION = "oss_session";
 
@@ -30,6 +33,9 @@ function argPreview(args?: Record<string, unknown>): string {
 }
 
 const toolLabel = (name: string) => name.replace(/_/g, " ");
+
+// logs names the attached files that are analyzed before the question is asked.
+const logs = (m?: Msg) => (m?.files || []).filter((a) => !a.preview).map((a) => a.file.name).join(", ");
 
 // Steps is what the assistant looked up: one line, which opens into all of them.
 function Steps({ tools, running }: { tools: Tool[]; running: boolean }) {
@@ -67,12 +73,13 @@ function Steps({ tools, running }: { tools: Tool[]; running: boolean }) {
 }
 
 // question is the request for a question: JSON, or a form when it carries files.
-function question(session: string, text: string, files: Attachment[]): RequestInit {
+function question(session: string, system: string, text: string, files: Attachment[]): RequestInit {
   if (!files.length) {
-    return { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: session, message: text }) };
+    return { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: session, system, message: text }) };
   }
   const form = new FormData();
   form.append("session_id", session);
+  form.append("system", system);
   form.append("message", text);
   for (const a of files) form.append("file", a.file, a.file.name);
   return { body: form };
@@ -97,7 +104,19 @@ function Files({ list, onRemove }: { list: Attachment[]; onRemove?: (a: Attachme
   );
 }
 
-export function Chat({ title }: { title: string }) {
+type Props = {
+  title: string;
+  names: SystemNames | null; // of the systems a chat can be about; null when there are none
+  systems: Summary[];
+  about: string;
+  onAbout: (id: string) => void;
+  onAdd?: () => void;
+  starter: { text: string; n: number }; // a new n starts a new chat, with text if any
+};
+
+const ADD = "+add";
+
+export function Chat({ title, names, systems, about, onAbout, onAdd, starter }: Props) {
   const sid = useRef(load(SESSION) || newSession());
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
@@ -155,6 +174,13 @@ export function Chat({ title }: { title: string }) {
         }
         return { ...a, tools };
       });
+    } else if (f.t === "report") {
+      patchLast((a) => ({ ...a, reports: [...(a.reports || []), f.report] }));
+    } else if (f.t === "about") {
+      onAbout(f.id); // the question named it
+      patchLast((a) => ({ ...a, system: f.id }));
+    } else if (f.t === "saved") {
+      patchLast((a) => ({ ...a, saved: [...(a.saved || []), { id: f.id, text: f.d }] }));
     } else if (f.t === "error") {
       patchLast((a) => ({ ...a, error: String(f.d) }));
     }
@@ -180,23 +206,49 @@ export function Chat({ title }: { title: string }) {
     setFiles((all) => all.filter((x) => x.id !== a.id));
   }
 
-  async function send() {
-    const text = input.trim();
-    const attached = files;
+  // A chat stays with one system: its history must not end up in another one's.
+  function choose(id: string) {
+    if (id === ADD) return onAdd?.();
+    if (messages.length > 0) startOver();
+    onAbout(id);
+  }
+
+  const started = useRef(starter.n);
+  useEffect(() => {
+    if (starter.n === started.current || busy) return;
+    started.current = starter.n;
+    if (messages.length > 0) startOver();
+    if (starter.text) send(starter.text);
+  }, [starter.n, busy]);
+
+  async function undo(msg: number, note: Saved, system: string) {
+    try {
+      await call("DELETE", `/${system}/notes/${note.id}`);
+    } catch {
+      return;
+    }
+    setMessages((all) => all.map((m, i) => (i === msg ? { ...m, saved: m.saved?.map((s) => (s.id === note.id ? { ...s, undone: true } : s)) } : m)));
+  }
+
+  async function send(given?: string) {
+    const text = given ?? input.trim();
+    const attached = given ? [] : files;
     if ((!text && !attached.length) || busy) return;
     const stop = new AbortController();
     abort.current = stop;
     follow.current = true;
-    setInput("");
-    setFiles([]);
+    if (!given) {
+      setInput("");
+      setFiles([]);
+    }
     setFileError("");
     setBusy(true);
-    setMessages((m) => [...m, { role: "user", content: text, tools: [], files: attached }, { role: "assistant", content: "", tools: [] }]);
+    setMessages((m) => [...m, { role: "user", content: text, tools: [], files: attached }, { role: "assistant", content: "", tools: [], system: about }]);
 
     try {
       const res = await api("/api/chat/stream", {
         method: "POST",
-        ...question(sid.current, text, attached),
+        ...question(sid.current, about, text, attached),
         signal: stop.signal,
       });
       if (!res.ok) {
@@ -289,6 +341,9 @@ export function Chat({ title }: { title: string }) {
             <p className="mt-2 max-w-[34rem] text-[15px] leading-relaxed text-muted-foreground">
               {title} answers from the documentation it was given and names its sources. Follow-up questions remember this chat.
             </p>
+            <Button type="button" variant="outline" onClick={() => fileRef.current?.click()} className="mt-5 self-start">
+              <Paperclip className="h-4 w-4" /> Analyze a log or support bundle
+            </Button>
           </div>
         ) : (
           <div className="mx-auto max-w-[46rem] space-y-6 px-4 py-6 md:px-6">
@@ -301,9 +356,30 @@ export function Chat({ title }: { title: string }) {
                 </div>
               ) : (
                 <div key={i}>
+                  {m.reports?.map((r, j) => <LogReport key={j} r={r} />)}
                   {m.tools.length > 0 && <Steps tools={m.tools} running={running && !m.content} />}
                   {m.content && <Markdown>{m.content}</Markdown>}
-                  {running && !m.content && <Dots />}
+                  {running && !m.content && (
+                    <div className="flex items-center gap-2.5 text-sm text-muted-foreground">
+                      <Dots />
+                      {!m.reports && !m.tools.length && logs(messages[i - 1]) && <span className="min-w-0 truncate">Reading {logs(messages[i - 1])}</span>}
+                    </div>
+                  )}
+                  {m.saved && m.saved.length > 0 && (
+                    <ul className="mt-3 space-y-1 text-sm text-muted-foreground">
+                      {m.saved.map((n) => (
+                        <li key={n.id} className="flex items-start gap-2">
+                          <Check className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                          <span className={cn("min-w-0 break-words", n.undone && "line-through")}>Saved: {n.text}</span>
+                          {!n.undone && (
+                            <button type="button" onClick={() => undo(i, n, m.system || "")} className="shrink-0 font-medium text-primary hover:underline">
+                              Undo
+                            </button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   {m.error && <p className="mt-2 text-sm text-destructive">{m.error}</p>}
                 </div>
               );
@@ -319,6 +395,24 @@ export function Chat({ title }: { title: string }) {
         }}
         className="mx-auto w-full max-w-[46rem] shrink-0 space-y-2 px-3 pb-3 pt-1 md:px-6 md:pb-6"
       >
+        {names && (
+          <div className="flex items-center gap-2 text-sm">
+            <label htmlFor="chat-system" className="shrink-0 text-muted-foreground">About</label>
+            <select
+              id="chat-system"
+              value={about}
+              disabled={busy}
+              onChange={(e) => choose(e.target.value)}
+              className="h-9 min-w-0 max-w-[18rem] rounded-md border border-input bg-card px-2 text-base disabled:opacity-50 md:text-sm"
+            >
+              <option value="">no {names.singular}</option>
+              {systems.map((s) => (
+                <option key={s.id} value={s.id}>{s.name}</option>
+              ))}
+              {onAdd && <option value={ADD}>Add a {names.singular}…</option>}
+            </select>
+          </div>
+        )}
         {files.length > 0 && <Files list={files} onRemove={remove} />}
         {files.some((a) => a.preview) && (
           <p className="text-[13px] text-muted-foreground">Pictures go to the AI service as they are, with any names in them. Names in logs are hidden.</p>
@@ -326,7 +420,7 @@ export function Chat({ title }: { title: string }) {
         {fileError && <p role="alert" className="text-sm text-destructive">{fileError}</p>}
         <div className="flex items-end gap-2">
         {messages.length > 0 && (
-          <Button type="button" variant="outline" size="icon" disabled={busy} onClick={startOver} aria-label="New chat" title="New chat" className="mb-[3px] md:mb-[5px]">
+          <Button type="button" variant="outline" size="icon" disabled={busy} onClick={() => startOver()} aria-label="New chat" title="New chat" className="mb-[3px] md:mb-[5px]">
             <SquarePen className="h-[18px] w-[18px]" />
           </Button>
         )}

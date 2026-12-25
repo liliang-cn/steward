@@ -25,7 +25,7 @@ func TestChatAttachments(t *testing.T) {
 	// its own around a question, so requests are told apart by a mark in it.
 	var mu sync.Mutex
 	var mark, last string
-	asked := 0
+	asked, reports := 0, 0
 	a := commandAgent(t, func(req string) string {
 		mu.Lock()
 		if strings.Contains(req, mark) {
@@ -58,6 +58,7 @@ func TestChatAttachments(t *testing.T) {
 		if code != 200 {
 			return code, body
 		}
+		reports = 0
 		text := ""
 		for _, line := range strings.Split(body, "\n") {
 			var f struct{ T, D string }
@@ -65,6 +66,8 @@ func TestChatAttachments(t *testing.T) {
 				continue
 			}
 			switch f.T {
+			case "report":
+				reports++
 			case "text":
 				text += f.D
 			case "reset":
@@ -79,7 +82,7 @@ func TestChatAttachments(t *testing.T) {
 	_ = png.Encode(&pic, image.NewRGBA(image.Rect(0, 0, 40, 40)))
 
 	code, text := ask("ann", "why did alice fail?", file{"a.log", []byte("ERROR: host=alice is down\n")})
-	if code != 200 || !strings.HasPrefix(text, "Look at alice now.") {
+	if code != 200 || reports != 1 || !strings.HasPrefix(text, "Look at alice now.") {
 		t.Errorf("%d %q", code, text)
 	}
 	if strings.Contains(last, "alice") || !strings.Contains(last, "is down") {
@@ -103,7 +106,7 @@ func TestChatAttachments(t *testing.T) {
 	}
 
 	txt := file{"a.txt", []byte("x")}
-	if code, _ := ask("ann", "", txt); code != 200 {
+	if code, _ := ask("ann", "", txt); code != 200 || reports != 0 {
 		t.Errorf("a file without a question: %d", code)
 	}
 	for name, c := range map[string]struct {

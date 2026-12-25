@@ -1,10 +1,11 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { MessagesSquare, ScrollText, Search as SearchIcon, Network, Sun, Moon, LogOut, Loader2, Settings as SettingsIcon, ExternalLink, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { MessagesSquare, Search as SearchIcon, Network, Sun, Moon, LogOut, Loader2, Settings as SettingsIcon, ExternalLink, PanelLeftClose, PanelLeftOpen, Server } from "lucide-react";
 import { Chat } from "@/components/Chat";
-import { LogAnalysis } from "@/components/LogAnalysis";
 import { Search } from "@/components/Search";
 import { Settings } from "@/components/Settings";
+import { Systems } from "@/components/Systems";
 import { api } from "@/lib/api";
+import { call, type Summary, type SystemNames } from "@/lib/systems";
 import { load, store } from "@/lib/store";
 import { savedTheme, saveTheme, type Theme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
@@ -12,13 +13,12 @@ import { cn } from "@/lib/utils";
 // The graph libraries are most of the download, and most visits do not need them.
 const GraphView = lazy(() => import("@/components/GraphView").then((m) => ({ default: m.GraphView })));
 
-type View = "chat" | "logs" | "search" | "graph" | "settings";
+type View = "chat" | "search" | "graph" | "systems" | "settings";
 type NavItem = { id: View; label: string; icon: typeof MessagesSquare };
-type Health = { domain: string; title: string; llm: boolean; user?: string; sign_out?: string; settings?: boolean };
+type Health = { domain: string; title: string; llm: boolean; user?: string; sign_out?: string; settings?: boolean; systems?: SystemNames | null };
 
 const VIEWS: NavItem[] = [
   { id: "chat", label: "Chat", icon: MessagesSquare },
-  { id: "logs", label: "Logs", icon: ScrollText },
   { id: "search", label: "Search", icon: SearchIcon },
   { id: "graph", label: "Graph", icon: Network },
 ];
@@ -30,6 +30,7 @@ const SETTINGS: NavItem = { id: "settings", label: "Settings", icon: SettingsIco
 const framed = window.self !== window.top;
 
 const SIDEBAR = "oss_sidebar";
+const ABOUT = "oss_system";
 
 export default function App() {
   const [view, setView] = useState<View>("chat");
@@ -37,6 +38,10 @@ export default function App() {
   const [health, setHealth] = useState<Health | null>(null);
   const [offline, setOffline] = useState(false);
   const [narrow, setNarrow] = useState(() => load(SIDEBAR) === "narrow");
+  const [systems, setSystems] = useState<Summary[]>([]);
+  const [system, setSystem] = useState(""); // open in its own view
+  const [about, setAbout] = useState(() => load(ABOUT) || ""); // the chat's
+  const [starter, setStarter] = useState({ text: "", n: 0 });
   const [theme, setTheme] = useState<Theme>(savedTheme);
 
   function loadHealth() {
@@ -60,7 +65,26 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const nav = health?.settings ? [...VIEWS, SETTINGS] : VIEWS;
+  const names = health?.systems || null;
+  function loadSystems() {
+    call<{ systems: Summary[] }>("GET", "")
+      .then((d) => setSystems(d.systems))
+      .catch(() => {});
+  }
+  useEffect(() => {
+    if (names) loadSystems();
+  }, [!!names, view === "chat"]);
+
+  function chooseAbout(id: string) {
+    store(ABOUT, id);
+    setAbout(id);
+  }
+
+  const nav: NavItem[] = [
+    ...VIEWS,
+    ...(names ? [{ id: "systems" as View, label: names.label, icon: Server }] : []),
+    ...(health?.settings ? [SETTINGS] : []),
+  ];
 
   function open(v: View) {
     setView(v);
@@ -176,9 +200,31 @@ export default function App() {
       <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         {status && <p role="status" className="border-b border-border bg-card px-4 py-2 text-center text-sm text-destructive">{status}</p>}
         <div className="relative min-h-0 flex-1">
-          {pane("chat", <Chat title={title} />)}
-          {pane("logs", <LogAnalysis />)}
+          {pane("chat", <Chat
+              title={title}
+              names={names}
+              systems={systems}
+              about={systems.some((s) => s.id === about) ? about : ""}
+              onAbout={chooseAbout}
+              onAdd={framed ? undefined : () => { setSystem(""); open("systems"); }}
+              starter={starter}
+            />)}
           {pane("search", <Search />)}
+          {names && pane(
+            "systems",
+            <Systems
+              names={names}
+              active={view === "systems"}
+              selected={system}
+              onSelect={setSystem}
+              onChanged={loadSystems}
+              onAsk={(id, start) => {
+                chooseAbout(id);
+                setStarter((s) => ({ text: start || "", n: s.n + 1 }));
+                open("chat");
+              }}
+            />
+          )}
           {pane("settings", <Settings onSaved={loadHealth} />)}
           {pane(
             "graph",

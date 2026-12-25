@@ -109,6 +109,12 @@ API behind your own, embed it with `Agent.WebHandler` and tell it who is asking
 and `/runs` are off. `WebOptions.Settings` adds a view where those you allow change the
 title and the AI service while it runs; you save the change.
 
+`WebOptions.Systems` keeps what your users look after, such as clusters or sites
+(`OpenSystems`). Each has a setup, a topology, notes and a history. You write the function
+that reads one; it gets a connection that can only read, and `Systems.Run` calls it once a
+day. A chat can be about one system: the model is told what is saved, reads the system
+again when that is too old, and saves lasting facts that the user mentions.
+
 To put the chat into another web page, add one line there:
 
 ```html
