@@ -5,9 +5,13 @@ package extract
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -38,10 +42,43 @@ type Triples struct {
 
 // Extractor calls an LLM to extract ontology triples for a Domain.
 type Extractor struct {
-	llm  agdomain.Generator
-	dom  *domain.Domain
-	warn sync.Once
+	llm   agdomain.Generator
+	dom   *domain.Domain
+	warn  sync.Once
+	model string
+	cache *Cache
 }
+
+// ErrUnreadable is a reply that is not the JSON that was asked for.
+var ErrUnreadable = errors.New("unreadable reply")
+
+const (
+	maxReplyTokens = 1500
+	// retryTokens is for the second try: most replies that cannot be read were
+	// cut off, by a chunk dense with names or a model that thinks first.
+	retryTokens = 4 * maxReplyTokens
+)
+
+// WithModel says which model llm is — its name, address and settings — so
+// that answers from another one are not taken for this one's.
+func (e *Extractor) WithModel(id string) *Extractor { e.model = id; return e }
+
+// WithCache keeps the model's answers in c. Nil is no cache.
+func (e *Extractor) WithCache(c *Cache) *Extractor { e.cache = c; return e }
+
+// key names a question: the whole prompt, which holds the vocabulary and the
+// chunk, and who is asked.
+func (e *Extractor) key(prompt string) string {
+	h := sha256.New()
+	for _, part := range []string{"1", e.model, strconv.Itoa(maxReplyTokens), strconv.Itoa(retryTokens), prompt} {
+		fmt.Fprintf(h, "%d:%s", len(part), part)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Fingerprint names how chunks are read: it changes with the vocabulary, the
+// prompt and the model, and not with the text.
+func (e *Extractor) Fingerprint() string { return e.key(e.prompt("")) }
 
 // New builds an Extractor. Pass nil llm to disable extraction.
 func New(llm agdomain.Generator, dom *domain.Domain) *Extractor {
@@ -51,10 +88,25 @@ func New(llm agdomain.Generator, dom *domain.Domain) *Extractor {
 // Extract returns the ontology fragment for one chunk.
 func (e *Extractor) Extract(ctx context.Context, chunk string) (*Triples, error) {
 	e.warnIfUnconstrained()
-	out, err := e.llm.Generate(ctx, e.prompt(chunk), &agdomain.GenerationOptions{
-		Temperature: 0,
-		MaxTokens:   1500,
-	})
+	prompt := e.prompt(chunk)
+	key := e.key(prompt)
+	if e.cache != nil {
+		if t, ok := e.cache.get(ctx, key); ok {
+			return t, nil
+		}
+	}
+	t, err := e.ask(ctx, prompt, maxReplyTokens)
+	if errors.Is(err, ErrUnreadable) {
+		t, err = e.ask(ctx, prompt, retryTokens)
+	}
+	if err == nil && e.cache != nil {
+		e.cache.put(ctx, key, t)
+	}
+	return t, err
+}
+
+func (e *Extractor) ask(ctx context.Context, prompt string, maxTokens int) (*Triples, error) {
+	out, err := e.llm.Generate(ctx, prompt, &agdomain.GenerationOptions{Temperature: 0, MaxTokens: maxTokens})
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +252,7 @@ func parse(s string) (*Triples, error) {
 	}
 	var t Triples
 	if err := json.Unmarshal([]byte(s), &t); err != nil {
-		return nil, fmt.Errorf("parse triples: %w", err)
+		return nil, fmt.Errorf("%w: %v", ErrUnreadable, err)
 	}
 	return &t, nil
 }

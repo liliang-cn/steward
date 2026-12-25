@@ -2,8 +2,11 @@ package knowledge
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 
+	"github.com/liliang-cn/cortexdb/v2/pkg/cortexdb"
 	"github.com/liliang-cn/cortexdb/v2/pkg/graphflow"
 )
 
@@ -65,4 +68,59 @@ func (s *Store) ResolveSpellings(ctx context.Context, dryRun bool) (*SpellingRep
 		out.Groups = append(out.Groups, SpellingGroup{Canonical: g.Canonical, Aliases: g.Aliases})
 	}
 	return out, nil
+}
+
+// ApplyMerges makes merges a person approved on an earlier build of the base,
+// and returns what it did and the groups it left alone, with the reason.
+//
+// Spellings that are not in this base are passed over. If the canonical one is
+// missing, the first that is there takes its place. Entities whose types differ
+// are not merged: one name for two things is what a type tells apart.
+func (s *Store) ApplyMerges(ctx context.Context, groups []SpellingGroup, dryRun bool) (*SpellingReport, []string, error) {
+	out := &SpellingReport{DryRun: dryRun}
+	var skipped []string
+	for _, g := range groups {
+		var names []string
+		seen := map[string]bool{}
+		nodeType, mixed := "", ""
+		for _, name := range append([]string{g.Canonical}, g.Aliases...) {
+			id := cortexdb.EntityNodeID(name)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			var typ string
+			err := s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(node_type,'') FROM graph_nodes WHERE id = ?`, id).Scan(&typ)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return nil, nil, fmt.Errorf("look up %q: %w", name, err)
+			}
+			if len(names) == 0 {
+				nodeType = typ
+			} else if typ != nodeType {
+				mixed = fmt.Sprintf("%s is a %s and %s is a %s", names[0], nodeType, name, typ)
+			}
+			names = append(names, name)
+		}
+		if mixed != "" {
+			skipped = append(skipped, mixed)
+			continue
+		}
+		if len(names) < 2 {
+			continue
+		}
+		if !dryRun {
+			if _, err := s.tb.MergeEntities(ctx, cortexdb.ToolMergeEntitiesRequest{Canonical: names[0], Aliases: names[1:]}); err != nil {
+				return nil, nil, fmt.Errorf("merge into %q: %w", names[0], err)
+			}
+		}
+		out.Merged += len(names) - 1
+		out.Groups = append(out.Groups, SpellingGroup{Canonical: names[0], Aliases: names[1:]})
+	}
+	if !dryRun && out.Merged > 0 {
+		s.BumpGeneration()
+	}
+	return out, skipped, nil
 }
