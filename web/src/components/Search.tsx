@@ -3,6 +3,7 @@ import { gsap } from "gsap";
 import { Search as SearchIcon, GitBranch, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, Input, Badge } from "@/components/ui/primitives";
+import { api } from "@/lib/api";
 
 type Hit = { DocumentID: string; Content: string; Score: number };
 type Neighbor = { Name: string; Type: string; Via: string; Summary: string; FilePath: string };
@@ -21,7 +22,7 @@ export function Search() {
     setLoading(true);
     setDone(false);
     try {
-      const r = await fetch("/api/search-graph", {
+      const r = await api("/api/search-graph", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query: q, top_k: 6 }),

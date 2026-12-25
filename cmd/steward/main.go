@@ -10,7 +10,6 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -612,17 +611,14 @@ func runServe(openUI bool) {
 	defer store.Close()
 
 	// Embedded web UI (web/dist) — nil if the build is absent.
-	var static fs.FS
-	if sub, e := fs.Sub(web.Dist, "dist"); e == nil {
-		if _, e2 := fs.Stat(sub, "index.html"); e2 == nil {
-			static = sub
-		}
-	}
+	static := web.UI()
 
 	addr := env("STEWARD_HTTP_ADDR", ":7634")
 	convMem := svc != nil && env("STEWARD_CONV_MEMORY", "on") != "off"
 	rlPerMin := envInt("STEWARD_RATE_LIMIT_PER_MIN", 30) // per-IP LLM-endpoint cap; 0 = unlimited
-	srv := httpapi.New(svc, store, dom, convMem, static, rlPerMin)
+	srv := httpapi.New(svc, store, dom, httpapi.Options{
+		ConvMemory: convMem, Static: static, RatePerMin: rlPerMin, ServerPaths: true, Runs: true,
+	})
 	fmt.Printf("steward serving %s on %s  (llm=%v, probes=%d, conv_memory=%v, ui=%v)\n", dom.Name, addr, svc != nil, len(dom.Probes), convMem, static != nil)
 	fmt.Println("API under /api/* ; web UI at / (if built)")
 

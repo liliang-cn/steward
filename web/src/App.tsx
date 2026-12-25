@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { gsap } from "gsap";
-import { MessagesSquare, ScrollText, Search as SearchIcon, Boxes, Circle, Network, Sun, Moon } from "lucide-react";
+import { MessagesSquare, ScrollText, Search as SearchIcon, Boxes, Circle, Network, Sun, Moon, LogOut } from "lucide-react";
 import { Chat } from "@/components/Chat";
 import { LogAnalysis } from "@/components/LogAnalysis";
 import { Search } from "@/components/Search";
 import { GraphView } from "@/components/GraphView";
+import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 type View = "chat" | "logs" | "search" | "graph";
-type Health = { domain: string; title: string; llm: boolean; probes: number; status: string };
+type Health = { domain: string; title: string; llm: boolean; probes: number; status: string; user?: string; sign_out?: string };
 type Theme = "dark" | "light";
 
 const NAV: { id: View; label: string; icon: typeof MessagesSquare }[] = [
@@ -30,7 +31,7 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    fetch("/api/healthz")
+    api("/api/healthz")
       .then((r) => r.json())
       .then((h: Health) => {
         setHealth(h);
@@ -79,6 +80,19 @@ export default function App() {
           {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           {theme === "dark" ? "Light theme" : "Dark theme"}
         </button>
+
+        {health?.user && (
+          <div className="mb-3 flex items-center justify-between gap-2 px-3 text-xs text-muted-foreground">
+            <span className="truncate">{health.user}</span>
+            {health.sign_out && (
+              <form method="post" action={health.sign_out}>
+                <button type="submit" className="flex items-center gap-1.5 transition-colors hover:text-foreground">
+                  <LogOut className="h-3.5 w-3.5" /> Sign out
+                </button>
+              </form>
+            )}
+          </div>
+        )}
 
         <div className="rounded-lg border border-border bg-background/30 p-3 text-xs">
           <div className="mb-1 flex items-center gap-1.5">

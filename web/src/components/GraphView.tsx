@@ -6,6 +6,7 @@ import fcose from "cytoscape-fcose";
 import { Network, Loader2, Search as SearchIcon, Boxes } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/primitives";
+import { api } from "@/lib/api";
 
 cytoscape.use(fcose);
 
@@ -274,7 +275,7 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
     setLoading(true);
     setSel(null);
     try {
-      const r = await fetch("/api/graph/all");
+      const r = await api("/api/graph/all");
       merge((await r.json()) as Graph, true);
     } finally {
       setLoading(false);
@@ -288,7 +289,7 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
     setLoading(true);
     setSel(null);
     try {
-      const r = await fetch(`/api/graph?q=${encodeURIComponent(q)}`);
+      const r = await api(`/api/graph?q=${encodeURIComponent(q)}`);
       merge((await r.json()) as Graph, true);
     } finally {
       setLoading(false);
@@ -296,7 +297,7 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
   }
 
   const expand = useCallback(async (id: string) => {
-    const r = await fetch(`/api/graph/expand?id=${encodeURIComponent(id)}`);
+    const r = await api(`/api/graph/expand?id=${encodeURIComponent(id)}`);
     merge((await r.json()) as Graph, false);
   }, [merge]);
 

@@ -752,7 +752,7 @@ func (a *Agent) Stream(ctx context.Context, sessionID, question string, on func(
 		}
 	}
 	// Emit the authoritative Complete answer if it wasn't already streamed.
-	if final != "" && !strings.Contains(full, strings.TrimSpace(final)) {
+	if agents.Unshown(full, final) {
 		if streamed {
 			on(Event{Kind: EventReset})
 		}

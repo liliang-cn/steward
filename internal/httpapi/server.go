@@ -6,8 +6,10 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -36,18 +38,53 @@ type Server struct {
 	svc        *agent.Service
 	store      *knowledge.Store
 	dom        *domain.Domain
-	convMemory bool       // cross-session conversation memory on /chat
-	static     fs.FS      // embedded web UI (may be nil)
-	limiter    *ipLimiter // per-IP rate limit on LLM endpoints
+	convMemory bool // cross-session conversation memory on /chat
+	opts       Options
+	limiter    *ipLimiter // rate limit on LLM endpoints
 	mu         sync.Mutex // serializes LLM agent runs (one ReAct loop at a time)
 }
 
+// Options is what a Server allows and to whom. The zero value is the closed one.
+type Options struct {
+	// ConvMemory recalls past turns of any conversation, by anyone, on /chat.
+	ConvMemory bool
+	// Static is the built web UI served at / (the API lives under /api).
+	Static fs.FS
+	// RatePerMin caps LLM requests per user, or per client IP without User. 0 = no cap.
+	RatePerMin int
+	// MaxUpload caps an uploaded log in bytes. 0 = no cap.
+	MaxUpload int64
+	// ServerPaths lets /analyze-log read a path on this machine.
+	ServerPaths bool
+	// Runs serves the recorded runs, which hold everybody's questions.
+	Runs bool
+	// User names who sent a request. With it, a chat belongs to its user, and a
+	// request without a name is refused.
+	User func(*http.Request) string
+	// SignOut is where the web UI posts to sign out.
+	SignOut string
+}
+
 // New builds a Server. Pass svc=nil for a search-only (no-LLM) deployment.
-// convMemory enables cross-session semantic recall of past chat turns on /chat.
-// static, when non-nil, is the built web UI served at / (API lives under /api).
-// rlPerMin caps LLM-endpoint requests per client IP per minute (0 = unlimited).
-func New(svc *agent.Service, store *knowledge.Store, dom *domain.Domain, convMemory bool, static fs.FS, rlPerMin int) *Server {
-	return &Server{svc: svc, store: store, dom: dom, convMemory: convMemory, static: static, limiter: newIPLimiter(rlPerMin)}
+func New(svc *agent.Service, store *knowledge.Store, dom *domain.Domain, o Options) *Server {
+	return &Server{svc: svc, store: store, dom: dom, convMemory: o.ConvMemory, opts: o, limiter: newIPLimiter(o.RatePerMin)}
+}
+
+func (s *Server) user(r *http.Request) string {
+	if s.opts.User == nil {
+		return ""
+	}
+	return s.opts.User(r)
+}
+
+// session is the id a chat is kept under. The client picks sid, so with users it
+// is tied to the one asking: knowing another user's id does not open their chat.
+func (s *Server) session(r *http.Request, sid string) string {
+	if s.opts.User == nil {
+		return sid
+	}
+	h := sha256.Sum256([]byte(s.user(r) + "\x00" + sid))
+	return "user-" + hex.EncodeToString(h[:16])
 }
 
 // ── per-IP rate limiter (sliding 60s window) ──
@@ -94,10 +131,14 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-// limited wraps an LLM-endpoint handler with the per-IP rate limit.
+// limited wraps an LLM-endpoint handler with the rate limit.
 func (s *Server) limited(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.limiter.allow(clientIP(r)) {
+		who := s.user(r)
+		if s.opts.User == nil {
+			who = clientIP(r)
+		}
+		if !s.limiter.allow(who) {
 			writeErr(w, http.StatusTooManyRequests, "rate limit exceeded — slow down")
 			return
 		}
@@ -120,16 +161,27 @@ func (s *Server) Routes() http.Handler {
 	api.HandleFunc("/graph", s.handleGraph)              // subgraph seeded by ?q=
 	api.HandleFunc("/graph/expand", s.handleGraphExpand) // one-hop expand ?id=
 	api.HandleFunc("/analyze-log", s.limited(s.handleAnalyzeLog))
-	api.HandleFunc("/runs", s.handleRuns)
-	api.HandleFunc("/runs/stats", s.handleRunsStats)
-	api.HandleFunc("/runs/detail", s.handleRunDetail)
+	if s.opts.Runs {
+		api.HandleFunc("/runs", s.handleRuns)
+		api.HandleFunc("/runs/stats", s.handleRunsStats)
+		api.HandleFunc("/runs/detail", s.handleRunDetail)
+	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/api/", http.StripPrefix("/api", api))
-	if s.static != nil {
-		mux.Handle("/", spaHandler(s.static))
+	if s.opts.Static != nil {
+		mux.Handle("/", spaHandler(s.opts.Static))
 	}
-	return logRequests(mux)
+	if s.opts.User == nil {
+		return logRequests(mux)
+	}
+	return logRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.user(r) == "" {
+			writeErr(w, http.StatusUnauthorized, "sign in first")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 // spaHandler serves static files from fsys, falling back to index.html so the
@@ -158,6 +210,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"title":  s.dom.Title,
 		"probes": len(s.dom.Probes),
 		"llm":    s.svc != nil,
+		"user":   s.user(r),
+
+		"sign_out": s.opts.SignOut,
 	})
 }
 
@@ -225,6 +280,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if sid == "" {
 		sid = newSessionID()
 	}
+	own := s.session(r, sid)
 
 	// Cross-session recall: pull semantically relevant turns from any past
 	// conversation and prepend them as optional context (best-effort).
@@ -245,7 +301,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	res, err := s.svc.Run(agents.WithKnowledgeSession(r.Context(), sid), message, agent.WithSessionID(sid))
+	res, err := s.svc.Run(agents.WithKnowledgeSession(r.Context(), own), message, agent.WithSessionID(own))
 	s.mu.Unlock()
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "chat failed: "+err.Error())
@@ -256,8 +312,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	// Persist this turn into the shared conversation memory (best-effort).
 	if s.convMemory {
-		_ = s.store.SaveTurn(r.Context(), sid, "user", req.Message)
-		_ = s.store.SaveTurn(r.Context(), sid, "assistant", answer)
+		_ = s.store.SaveTurn(r.Context(), own, "user", req.Message)
+		_ = s.store.SaveTurn(r.Context(), own, "assistant", answer)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -337,6 +393,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	if sid == "" {
 		sid = newSessionID()
 	}
+	own := s.session(r, sid)
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
@@ -365,7 +422,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	// chunks so the client still sees a progressive reveal.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	events, err := s.svc.RunStreamWithOptions(agents.WithKnowledgeSession(r.Context(), sid), message, agent.WithSessionID(sid))
+	events, err := s.svc.RunStreamWithOptions(agents.WithKnowledgeSession(r.Context(), own), message, agent.WithSessionID(own))
 	if err != nil {
 		frame(map[string]any{"t": "error", "d": err.Error()})
 		frame(map[string]any{"t": "done"})
@@ -423,7 +480,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	// real answer via task_complete, `final` holds it and the streamed text doesn't
 	// contain it — clear the preamble and emit the real answer. When the answer was
 	// itself streamed, `full` already contains `final`, so we leave it alone.
-	if final != "" && !strings.Contains(full, strings.TrimSpace(final)) {
+	if agents.Unshown(full, final) {
 		if streamed {
 			frame(map[string]any{"t": "reset"}) // drop the preamble shown so far
 		}
@@ -449,8 +506,8 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	}
 	frame(map[string]any{"t": "done"})
 	if s.convMemory && full != "" {
-		_ = s.store.SaveTurn(context.Background(), sid, "user", userMsg)
-		_ = s.store.SaveTurn(context.Background(), sid, "assistant", full)
+		_ = s.store.SaveTurn(context.Background(), own, "user", userMsg)
+		_ = s.store.SaveTurn(context.Background(), own, "assistant", full)
 	}
 }
 
@@ -548,7 +605,11 @@ func (s *Server) handleAskStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
-	if !streamed && final != "" {
+	if agents.Unshown(shown.String(), final) {
+		if streamed {
+			fmt.Fprint(w, "event: reset\ndata: \n\n")
+		}
+		shown.Reset()
 		shown.WriteString(final)
 		sendData(final)
 	}
@@ -661,7 +722,14 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "use POST")
 		return
 	}
+	if s.opts.MaxUpload > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, s.opts.MaxUpload)
+	}
 	path, cleanup, err := s.resolveLogInput(r)
+	if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
+		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("the upload is larger than %d MiB", tooBig.Limit>>20))
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -715,13 +783,14 @@ func (s *Server) resolveLogInput(r *http.Request) (string, func(), error) {
 	noop := func() {}
 	ct := r.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(256 << 20); err != nil {
+		if err := r.ParseMultipartForm(32 << 20); err != nil { // the rest goes to disk
 			return "", noop, fmt.Errorf("parse upload: %w", err)
 		}
 		file, hdr, err := r.FormFile("log")
 		if err != nil {
 			return "", noop, fmt.Errorf("missing 'log' file field: %w", err)
 		}
+		defer r.MultipartForm.RemoveAll()
 		defer file.Close()
 		tmp, err := os.CreateTemp("", "oss-upload-*"+ext(hdr.Filename))
 		if err != nil {
@@ -736,6 +805,9 @@ func (s *Server) resolveLogInput(r *http.Request) (string, func(), error) {
 		return tmp.Name(), func() { os.Remove(tmp.Name()) }, nil
 	}
 
+	if !s.opts.ServerPaths {
+		return "", noop, fmt.Errorf("upload the log as a multipart 'log' file")
+	}
 	var body struct {
 		Path string `json:"path"`
 	}
