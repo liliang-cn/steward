@@ -63,6 +63,8 @@ func main() {
 		runAsk(strings.Join(os.Args[2:], " "))
 	case "ingest":
 		runIngest(strings.Join(os.Args[2:], " "))
+	case "sync":
+		runSync(os.Args[2:])
 	case "purge":
 		runPurge(os.Args[2:])
 	case "ingest-api":
@@ -170,6 +172,16 @@ func runIngest(dir string) {
 		fmt.Printf("ingested %s\n", f)
 	}
 	fmt.Printf("done: %d document(s) into %s\n", len(matches), cfg.KnowledgeDBPath)
+	failOnLostGraphs()
+}
+
+// failOnLostGraphs ends a command with an error when the text went in and part
+// of the graph did not. What was extracted is remembered, so running the
+// command again asks only about the rest.
+func failOnLostGraphs() {
+	if extraction, upsert := knowledge.IngestFailures(); extraction+upsert > 0 {
+		fail("the graph is not up to date: %d extraction(s) and %d write(s) failed; run it again", extraction, upsert)
+	}
 }
 
 // runExport writes the store's documents back out as markdown.
@@ -270,15 +282,36 @@ func checkAlchemy(cfg config.Config) knowledge.Check {
 //
 // Dry by default. Deleting a node is not reversible and the list is short
 // enough to read, so the flag is on the side that changes the graph.
+//
+// --save keeps the merges in a file and --from makes them again, for a base
+// that is built from nothing: approving a merge once should be enough.
 func runResolve(args []string) {
 	apply := false
-	for _, a := range args {
-		switch a {
-		case "--apply":
+	var save, from string
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--apply":
 			apply = true
-		case "--dry-run", "-n":
+		case a == "--dry-run" || a == "-n":
+		case (a == "--save" || a == "--from") && i+1 < len(args):
+			i++
+			if a == "--save" {
+				save = args[i]
+			} else {
+				from = args[i]
+			}
 		default:
-			fail("resolve: unknown flag %q (--apply to merge; dry by default)", a)
+			fail("resolve: unknown flag %q (--apply to merge; dry by default; --save FILE, --from FILE)", a)
+		}
+	}
+	if save != "" && (from != "" || !apply) {
+		fail("resolve: --save goes with --apply")
+	}
+	var saved []knowledge.SpellingGroup
+	var err error
+	if path := save + from; path != "" {
+		if saved, err = loadMerges(path); err != nil && (from != "" || !os.IsNotExist(err)) {
+			fail("resolve: %v", err)
 		}
 	}
 
@@ -289,13 +322,27 @@ func runResolve(args []string) {
 	}
 	defer store.Close()
 
-	rep, err := store.ResolveSpellings(context.Background(), !apply)
+	var rep *knowledge.SpellingReport
+	if from != "" {
+		var skipped []string
+		rep, skipped, err = store.ApplyMerges(context.Background(), saved, !apply)
+		for _, why := range skipped {
+			fmt.Fprintf(os.Stderr, "not merged: %s\n", why)
+		}
+	} else {
+		rep, err = store.ResolveSpellings(context.Background(), !apply)
+	}
 	if err != nil {
 		fail("resolve: %v", err)
 	}
 	if len(rep.Groups) == 0 {
-		fmt.Println("every entity is spelled one way; nothing to merge")
+		fmt.Println("nothing to merge")
 		return
+	}
+	if save != "" {
+		if err := saveMerges(save, saved, rep.Groups); err != nil {
+			fail("the merges were made but not saved: %v", err)
+		}
 	}
 	verb := "would merge"
 	if apply {
@@ -510,6 +557,7 @@ func runIngestRepo(arg string) {
 	}
 	fmt.Printf("ingested %s — %d docs, %d code files, %d error strings, %d skipped\n",
 		name, st.DocFiles, st.CodeFiles, st.ErrorStrings, st.Skipped)
+	failOnLostGraphs()
 }
 
 // runRefresh cleanly updates a single source in place: it purges that source's
@@ -577,6 +625,7 @@ func runRefresh(arg string) {
 		fail("ingest repo: %v", e)
 	}
 	fmt.Printf("[reingest] %s — %d docs, %d code files, %d error strings\n", name, st.DocFiles, st.CodeFiles, st.ErrorStrings)
+	failOnLostGraphs()
 }
 
 func fileExists(p string) bool {
@@ -997,6 +1046,8 @@ usage:
   steward serve               start the HTTP API (STEWARD_HTTP_ADDR, default :7634)
   steward analyze-log <path>  triage a log file / dir / .tar.gz / .tar.xz / .zip, then AI diagnosis
   steward ingest <dir>        ingest *.md docs from a directory
+  steward sync [--as NAME] [--dry-run] [--no-graph] <dir>   ingest what is new or changed in a
+                              directory of *.md docs, and remove what was deleted from it
   steward ingest-repo <url>   one-liner: clone → understand → import (auto-salvages a stall)
   steward purge <document-id> | --prefix <p>   remove a source's chunks and graph nodes
   steward ingest-cli [--repo R [--code-path D]] <bin>   a command line's --help as a reference and a graph
@@ -1007,7 +1058,8 @@ usage:
   steward import-model <f>    import an object model: .proto / OpenAPI .yaml|.json / .h struct / .sql
   steward salvage <repo-dir>  rebuild a graph from a stalled understand run's intermediate batches
   steward check <command...>  test a command against the red-line safety wall
-  steward resolve [--apply]   merge entities that are one concept spelled several ways
+  steward resolve [--apply [--save F]] [--from F]   merge entities that are one concept spelled
+                              several ways; --save keeps the merges, --from makes them again
   steward version
 
 env:
@@ -1016,6 +1068,8 @@ env:
   STEWARD_LLM_MODEL     default gpt-4o
   STEWARD_EMB_*         embedder for GraphRAG memory (defaults to LLM creds)
   STEWARD_DB_PATH       graph-memory db (default ./data/steward.db)
+  STEWARD_EXTRACT_CACHE what the model said about text already read (default extract-cache.db
+                        beside the knowledge base; off = ask every time)
   STEWARD_UNDERSTAND_CMD  command run in a repo to produce knowledge-graph.json
   STEWARD_ALCHEMY_ADDR    alchemy gRPC address; prose is then extracted through alchemy
                             (provenance on every node and edge, conflicts held for review)

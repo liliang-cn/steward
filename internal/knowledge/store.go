@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -847,6 +848,9 @@ func (s *Store) replaceDocumentGraph(ctx context.Context, docID string) error {
 }
 
 func (s *Store) PurgeSource(ctx context.Context, docMatch string, prefix bool) (embCount, nodeCount int, err error) {
+	if err := s.forgetSources(ctx, docMatch, prefix); err != nil {
+		return 0, 0, fmt.Errorf("forget source: %w", err)
+	}
 	sqldb := s.db.SQL()
 	q := `SELECT id, json_extract(metadata,'$.document_id') FROM embeddings WHERE json_extract(metadata,'$.document_id') = ?`
 	arg := docMatch
@@ -1344,7 +1348,31 @@ type DocumentGraph struct {
 	Relations []cortexdb.ToolRelationInput
 	Held      string
 	Notes     []string
+	// Incomplete is non-empty when part of the document could not be asked
+	// about — the model was down for some chunks. It does not replace a graph
+	// the document already has, which knew about those chunks.
+	Incomplete string
 }
+
+// GraphState is what an ingest did to a document's graph.
+type GraphState int
+
+const (
+	GraphNone    GraphState = iota // no extractor: text only
+	GraphWritten                   // the whole graph was written
+	GraphPartial                   // new document, part of it unread: what there is was written
+	GraphKept                      // extraction failed: the previous graph, if any, stands
+	GraphHeld                      // the extractor is waiting for a person
+)
+
+// IngestResult is what an ingest did. Reason says why a graph is not whole.
+type IngestResult struct {
+	Graph  GraphState
+	Reason string
+}
+
+// Done reports whether nothing is left to do for the document.
+func (r IngestResult) Done() bool { return r.Graph == GraphNone || r.Graph == GraphWritten }
 
 // DocumentExtractor turns one document's chunks into a graph.
 //
@@ -1360,9 +1388,20 @@ type DocumentExtractor interface {
 // configured embedder), and — when ex != nil — asks the extractor for the
 // document's graph and writes it. Requires an embedder.
 func (s *Store) IngestSemantic(ctx context.Context, docID, title, content string, ex DocumentExtractor) error {
+	_, err := s.Ingest(ctx, docID, title, content, ex)
+	return err
+}
+
+// Ingest is IngestSemantic for a caller that needs to know what became of the
+// graph. A failed extraction is in the result and not an error: the text is in.
+func (s *Store) Ingest(ctx context.Context, docID, title, content string, ex DocumentExtractor) (IngestResult, error) {
+	var none IngestResult
 	pieces := chunk(content, 1200)
 	if len(pieces) == 0 {
-		return nil
+		return none, nil
+	}
+	if err := s.touchSource(ctx, docID); err != nil {
+		return none, fmt.Errorf("ingest %s: %w", docID, err)
 	}
 	// 1. embed + store vectors in one batched call (the embedder sub-batches
 	//    to a provider-safe size internally).
@@ -1374,11 +1413,14 @@ func (s *Store) IngestSemantic(ctx context.Context, docID, title, content string
 		texts[id] = ch
 	}
 	if err := s.insertTexts(ctx, texts, map[string]string{"document_id": docID, "title": title}); err != nil {
-		return fmt.Errorf("embed chunks: %w", err)
+		return none, fmt.Errorf("embed chunks: %w", err)
 	}
 	// Vectors are stored; bump generation on return so cached queries see both
 	// the new chunks and whatever graph update succeeds below.
 	defer s.BumpGeneration()
+	if err := s.dropChunksFrom(ctx, docID, len(pieces)); err != nil {
+		return none, err
+	}
 
 	// The document's old graph is replaced only by a new one. An embedder
 	// that is down is the common failure — it happened twice while
@@ -1388,7 +1430,7 @@ func (s *Store) IngestSemantic(ctx context.Context, docID, title, content string
 	// A re-ingest through an unreachable alchemy did exactly that: two
 	// documents, eighteen nodes, zero afterwards, and "ingested" on stdout.
 	if ex == nil {
-		return s.replaceDocumentGraph(ctx, docID)
+		return none, s.replaceDocumentGraph(ctx, docID)
 	}
 	return s.extractAndWrite(ctx, docID, chunks, ex)
 }
@@ -1398,32 +1440,48 @@ func (s *Store) IngestSemantic(ctx context.Context, docID, title, content string
 // entirely while ingest kept reporting success — every chunk was embedded,
 // every entity was refused, and nothing anywhere said so. One line per
 // document is enough to notice; the caller still gets its vectors.
-func (s *Store) extractAndWrite(ctx context.Context, docID string, chunks []Chunk, ex DocumentExtractor) error {
+func (s *Store) extractAndWrite(ctx context.Context, docID string, chunks []Chunk, ex DocumentExtractor) (IngestResult, error) {
 	dg, err := ex.ExtractDocument(ctx, docID, chunks)
 	if err != nil {
 		extractFailures.Add(1)
 		logOnce(&extractLogged, "[steward] knowledge: ontology extraction failed for %s, storing vectors only and keeping its previous graph: %v", docID, err)
-		return nil
+		return IngestResult{Graph: GraphKept, Reason: err.Error()}, nil
 	}
 	if dg == nil {
-		return nil
+		return IngestResult{Graph: GraphWritten}, nil
+	}
+	if dg.Incomplete != "" {
+		extractFailures.Add(1)
+		had, err := s.hasDocumentGraph(ctx, docID)
+		if err != nil {
+			return IngestResult{}, fmt.Errorf("look for the graph of %s: %w", docID, err)
+		}
+		if had {
+			log.Printf("[steward] knowledge: %s: keeping its previous graph: %s", docID, dg.Incomplete)
+			return IngestResult{Graph: GraphKept, Reason: dg.Incomplete}, nil
+		}
+		log.Printf("[steward] knowledge: %s: its graph is incomplete: %s", docID, dg.Incomplete)
 	}
 	return s.writeDocumentGraph(ctx, docID, dg)
 }
 
 // writeDocumentGraph upserts the extracted graph (serialized — single SQLite
 // writer). A held graph is not written; see DocumentGraph.Held.
-func (s *Store) writeDocumentGraph(ctx context.Context, docID string, dg *DocumentGraph) error {
+func (s *Store) writeDocumentGraph(ctx context.Context, docID string, dg *DocumentGraph) (IngestResult, error) {
+	res := IngestResult{Graph: GraphWritten}
+	if dg.Incomplete != "" {
+		res = IngestResult{Graph: GraphPartial, Reason: dg.Incomplete}
+	}
 	for _, note := range dg.Notes {
 		log.Printf("[steward] knowledge: %s: %s", docID, note)
 	}
 	if dg.Held != "" {
 		heldDocuments.Add(1)
 		log.Printf("[steward] knowledge: %s: graph withheld — %s. Vectors are stored and any previous graph kept; the new graph is written once the review is answered and the source re-ingested.", docID, dg.Held)
-		return nil
+		return IngestResult{Graph: GraphHeld, Reason: dg.Held}, nil
 	}
 	if err := s.replaceDocumentGraph(ctx, docID); err != nil {
-		return err
+		return res, err
 	}
 	var ents []cortexdb.ToolEntityInput
 	for _, e := range dg.Entities {
@@ -1439,6 +1497,7 @@ func (s *Store) writeDocumentGraph(ctx context.Context, docID string, dg *Docume
 		// fail ingest; it is a reason to say something.
 		if _, err := s.tb.UpsertEntities(ctx, cortexdb.ToolUpsertEntitiesRequest{DocumentID: docID, Entities: ents}); err != nil {
 			upsertFailures.Add(1)
+			res = IngestResult{Graph: GraphPartial, Reason: err.Error()}
 			logOnce(&upsertLogged, "[steward] knowledge: storing extracted entities failed for %s, the graph will not grow: %v", docID, err)
 		} else {
 			// The graph now holds entities extracted under the vocabulary
@@ -1457,10 +1516,11 @@ func (s *Store) writeDocumentGraph(ctx context.Context, docID string, dg *Docume
 	if len(rels) > 0 {
 		if _, err := s.tb.UpsertRelations(ctx, cortexdb.ToolUpsertRelationsRequest{DocumentID: docID, Relations: rels}); err != nil {
 			upsertFailures.Add(1)
+			res = IngestResult{Graph: GraphPartial, Reason: err.Error()}
 			logOnce(&upsertLogged, "[steward] knowledge: storing extracted relations failed for %s, the graph will not be walkable: %v", docID, err)
 		}
 	}
-	return nil
+	return res, nil
 }
 
 // IngestHeld reports how many documents an extractor has held back from the
@@ -1480,6 +1540,9 @@ func PerChunk(ex *extract.Extractor) DocumentExtractor {
 
 type perChunk struct{ ex *extract.Extractor }
 
+// Fingerprint changes when the same text would be asked about differently.
+func (p perChunk) Fingerprint() string { return p.ex.Fingerprint() }
+
 func (p perChunk) ExtractDocument(ctx context.Context, docID string, chunks []Chunk) (*DocumentGraph, error) {
 	type frag struct {
 		chunkID string
@@ -1489,8 +1552,8 @@ func (p perChunk) ExtractDocument(ctx context.Context, docID string, chunks []Ch
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	frags := make([]frag, 0, len(chunks))
-	var firstErr error
-	failed := 0
+	var firstErr, firstUnreadable error
+	failed, unreadable := 0, 0
 	for _, c := range chunks {
 		wg.Add(1)
 		sem <- struct{}{}
@@ -1500,10 +1563,17 @@ func (p perChunk) ExtractDocument(ctx context.Context, docID string, chunks []Ch
 			tr, err := p.ex.Extract(ctx, text)
 			mu.Lock()
 			defer mu.Unlock()
+			if errors.Is(err, extract.ErrUnreadable) {
+				unreadable++
+				if firstUnreadable == nil {
+					firstUnreadable = fmt.Errorf("%s: %w", id, err)
+				}
+				return
+			}
 			if err != nil {
 				failed++
 				if firstErr == nil {
-					firstErr = err
+					firstErr = fmt.Errorf("%s: %w", id, err)
 				}
 				return
 			}
@@ -1513,15 +1583,21 @@ func (p perChunk) ExtractDocument(ctx context.Context, docID string, chunks []Ch
 		}(c.ID, c.Text)
 	}
 	wg.Wait()
-	// Every chunk failing is the extractor failing; some failing is a note.
-	// The distinction matters to whoever reads the log: the first is "the
-	// model is down", the second is "one chunk was odd".
-	if failed == len(chunks) && firstErr != nil {
-		return nil, firstErr
+	// Every chunk failing is the extractor failing. Some calls failing is a
+	// graph with holes that asking again fills. A reply that cannot be read is
+	// the chunk being odd: asking again gives the same reply, so it is a note
+	// and does not keep the rest of the document from being finished.
+	if failed+unreadable == len(chunks) {
+		if err := cmp.Or(firstErr, firstUnreadable); err != nil {
+			return nil, err
+		}
 	}
 	dg := &DocumentGraph{}
 	if failed > 0 {
-		dg.Notes = append(dg.Notes, fmt.Sprintf("%d of %d chunks failed extraction, first: %v", failed, len(chunks), firstErr))
+		dg.Incomplete = fmt.Sprintf("%d of %d chunks failed extraction, first: %v", failed, len(chunks), firstErr)
+	}
+	if unreadable > 0 {
+		dg.Notes = append(dg.Notes, fmt.Sprintf("the model's reply for %d of %d chunks could not be read, so the graph is without them; first: %v", unreadable, len(chunks), firstUnreadable))
 	}
 	for _, f := range frags {
 		for _, e := range f.tr.Entities {

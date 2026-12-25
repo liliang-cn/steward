@@ -60,6 +60,8 @@ steward chat                 multi-turn (history kept across turns)
 steward serve                start the HTTP API (STEWARD_HTTP_ADDR, default :7634)
 steward analyze-log <path>   triage a log file / dir / .tar.gz / .tar.xz / .zip, + AI diagnosis
 steward ingest <dir>         ingest *.md docs
+steward sync <dir>           the same, only for what is new or changed, and removing what was deleted
+                             (--dry-run to look first, --as NAME when the path varies)
 steward ingest-cli [--repo R] <bin>   walk every subcommand's --help into a command reference AND a
                              graph (command → flag / argument / subcommand); with --repo, each
                              command is linked to the function in R's code graph that implements it
@@ -178,6 +180,22 @@ one way or the other, so switching means ingesting again.
 
 `steward eval cases.json -retrieval-only -k 5` checks, without calling a model, that search finds
 each question's `expect` text; add `-fail-under 0.8` to use it as a test.
+
+### Keeping the base up to date
+
+`steward sync <dir>` does a document again when its text changed, or when the vocabulary, the
+prompt or the model did, and skips the rest. It removes only documents that a sync of the same
+source put in. If the model fails partway, a document keeps the graph it had, the command exits
+with an error, and the next sync finishes it. Without an LLM key it stops, because reading the
+docs again without one would remove their graphs; `--no-graph` says that is meant.
+
+What the model said about each piece of text is kept in `extract-cache.db` beside the knowledge
+base (`STEWARD_EXTRACT_CACHE=<file>`, or `off`), so building a base from nothing pays only for
+text it has not seen. It holds the extracted entities and relations, and `purge` does not clear
+it: delete the file to forget them. Extraction through alchemy does not use it.
+
+`steward resolve --apply --save merges.json` keeps the merges you approve, and
+`steward resolve --from merges.json --apply` makes them again in a new base.
 
 A model that reasons before it answers can spend its whole reply doing so during `ingest`, which is
 slow and may extract nothing. Set `STEWARD_LLM_REASONING_EFFORT=none` for that command.
