@@ -20,6 +20,8 @@ type WebOptions struct {
 	// RatePerMinute caps questions per user, or per client IP without User
 	// (default 30).
 	RatePerMinute int
+	// Settings, when set, adds a view to change the title and the AI service.
+	Settings *WebSettingsOptions
 }
 
 // WebHandler is steward's web page at / with its API under /api. It has no login
@@ -36,11 +38,13 @@ func (a *Agent) WebHandler(o WebOptions) http.Handler {
 	if o.RatePerMinute <= 0 {
 		o.RatePerMinute = 30
 	}
-	svc := a.svc
-	if a.llmAPIKey == "" {
-		svc = nil // search only
-	}
-	return httpapi.New(svc, a.store, a.dom, httpapi.Options{
+	h := httpapi.Options{
+		HasLLM: a.hasLLMKey, // without a key: search only
 		Static: web.UI(), RatePerMin: o.RatePerMinute, MaxUpload: o.MaxUploadBytes, User: o.User, SignOut: o.SignOutURL,
-	}).Routes()
+	}
+	if o.Settings != nil {
+		s := newWebSettings(a, *o.Settings)
+		h.Settings, h.MayConfigure, h.Title = s, s.allowed, s.name
+	}
+	return httpapi.New(a.svc, a.store, a.dom, h).Routes()
 }

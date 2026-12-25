@@ -178,6 +178,7 @@ type Agent struct {
 	// form that demands the key back on every edit is a form that gets the key
 	// pasted into it, and then into a log, once a week.
 	llmAPIKey string
+	llmMu     sync.Mutex // guards llmAPIKey
 	// embBaseURL is kept for Doctor, whose first check is whether a proxy sits
 	// in front of this endpoint.
 	embBaseURL string
@@ -309,6 +310,14 @@ func (a *Agent) LLM() LLMSettings {
 	return LLMSettings{BaseURL: d.BaseURL, Model: d.Model}
 }
 
+func (a *Agent) llmKey() string {
+	a.llmMu.Lock()
+	defer a.llmMu.Unlock()
+	return a.llmAPIKey
+}
+
+func (a *Agent) hasLLMKey() bool { return a.llmKey() != "" }
+
 // SetLLM changes the model the agent generates with, without a restart.
 //
 // This exists because restarting is not a neutral act everywhere it runs: in
@@ -329,6 +338,8 @@ func (a *Agent) LLM() LLMSettings {
 //
 // In-flight requests finish on the provider they started with.
 func (a *Agent) SetLLM(s LLMSettings, apiKey string) (LLMSettings, error) {
+	a.llmMu.Lock()
+	defer a.llmMu.Unlock()
 	cur := a.llm.Desc()
 	next := agents.LLMDesc{BaseURL: cur.BaseURL, Model: cur.Model, ReasoningEffort: cur.ReasoningEffort}
 	if v := strings.TrimSpace(s.BaseURL); v != "" {

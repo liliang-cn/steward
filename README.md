@@ -106,10 +106,30 @@ GET  /runs/detail    ?id=<run_id>                     → run metadata + ordered
 `steward serve` has no login: anyone who can reach it can use it. To put the page and
 API behind your own, embed it with `Agent.WebHandler` and tell it who is asking
 (`WebOptions.User`). Each user's chats are then their own, and paths on the server
-and `/runs` are off.
+and `/runs` are off. `WebOptions.Settings` adds a view where those you allow change the
+title and the AI service while it runs; you save the change.
+
+To put the chat into another web page, add one line there:
+
+```html
+<script src="https://assistant.example.com/widget.js" defer></script>
+```
+
+It adds a button that opens the chat; `web/public/widget.js` lists the options, such as
+filling an element of the page instead. The chat runs in a frame, so your login has to
+let that page frame it (`Content-Security-Policy: frame-ancestors`), serve `/widget.js`
+without a sign-in, and, for a page on another site, set its cookie with `SameSite=None;
+Secure; Partitioned`. The other page's own policy, if it has one, must allow the
+assistant in `script-src` and `frame-src`.
 
 Multi-turn history is keyed by `session_id` and persisted by agent-go's session
 store (at `STEWARD_DB_PATH`), so conversations survive across requests and restarts.
+
+`/chat/stream` also takes a multipart form with `message`, `session_id` and up to four
+`file` fields: logs, archives of logs, small text files, or PNG, JPEG, WebP or GIF
+pictures for a model that reads them. Secrets, host names and addresses in the text files
+are hidden from the model, as in `analyze-log`, and restored in the answer. Pictures go
+out as they are.
 
 Two memory layers on `/chat`:
 - **within-session** — agent-go session history (same `session_id`).

@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Check, ChevronRight, Loader2, Square, SquarePen } from "lucide-react";
+import { ArrowUp, Check, ChevronRight, FileText, Loader2, Paperclip, Square, SquarePen, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/primitives";
 import { Markdown } from "@/components/Markdown";
 import { api, apiError } from "@/lib/api";
+import { MAX_FILES, prepare, release, type Attachment } from "@/lib/attach";
+import { load, store } from "@/lib/store";
+import { cn } from "@/lib/utils";
 
 type Tool = { name: string; args?: Record<string, unknown>; done: boolean; count: number };
-type Msg = { role: "user" | "assistant"; content: string; tools: Tool[]; error?: string };
+type Msg = { role: "user" | "assistant"; content: string; tools: Tool[]; files?: Attachment[]; error?: string };
 
 const SESSION = "oss_session";
 
@@ -14,7 +17,7 @@ const argsKey = (args?: Record<string, unknown>) => JSON.stringify(args || {});
 
 function newSession() {
   const id = "web-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
-  localStorage.setItem(SESSION, id);
+  store(SESSION, id);
   return id;
 }
 
@@ -63,13 +66,48 @@ function Steps({ tools, running }: { tools: Tool[]; running: boolean }) {
   );
 }
 
+// question is the request for a question: JSON, or a form when it carries files.
+function question(session: string, text: string, files: Attachment[]): RequestInit {
+  if (!files.length) {
+    return { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: session, message: text }) };
+  }
+  const form = new FormData();
+  form.append("session_id", session);
+  form.append("message", text);
+  for (const a of files) form.append("file", a.file, a.file.name);
+  return { body: form };
+}
+
+// Files shows what is attached; with onRemove, before it is sent.
+function Files({ list, onRemove }: { list: Attachment[]; onRemove?: (a: Attachment) => void }) {
+  return (
+    <ul className="flex flex-wrap gap-2">
+      {list.map((a) => (
+        <li key={a.id} className="flex h-11 max-w-full items-center gap-2 overflow-hidden rounded-md border border-border bg-card pl-1.5 text-sm">
+          {a.preview ? <img src={a.preview} alt="" className="h-8 w-8 shrink-0 rounded object-cover" /> : <FileText className="ml-1 h-[18px] w-[18px] shrink-0 text-muted-foreground" />}
+          <span className={cn("min-w-0 max-w-[14rem] truncate", !onRemove && "pr-2.5")}>{a.file.name}</span>
+          {onRemove && (
+            <button type="button" onClick={() => onRemove(a)} aria-label={`Remove ${a.file.name}`} className="flex h-11 w-9 shrink-0 items-center justify-center text-muted-foreground hover:text-foreground">
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function Chat({ title }: { title: string }) {
-  const sid = useRef(localStorage.getItem(SESSION) || newSession());
+  const sid = useRef(load(SESSION) || newSession());
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
+  const [files, setFiles] = useState<Attachment[]>([]);
+  const [fileError, setFileError] = useState("");
+  const [drag, setDrag] = useState(false);
   const [busy, setBusy] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const abort = useRef<AbortController | null>(null);
   const follow = useRef(true); // keep the end in view until the reader scrolls up
 
@@ -122,24 +160,51 @@ export function Chat({ title }: { title: string }) {
     }
   }
 
+  async function add(list: File[]) {
+    if (!list.length) return;
+    setFileError(files.length + list.length > MAX_FILES ? `Attach at most ${MAX_FILES} files to one question.` : "");
+    for (const f of list.slice(0, MAX_FILES - files.length)) {
+      try {
+        const a = await prepare(f);
+        setFiles((all) => [...all, a].slice(0, MAX_FILES));
+      } catch (e: any) {
+        setFileError(e?.message || String(e));
+      }
+    }
+    inputRef.current?.focus();
+  }
+
+  function remove(a: Attachment) {
+    release([a]);
+    setFileError("");
+    setFiles((all) => all.filter((x) => x.id !== a.id));
+  }
+
   async function send() {
     const text = input.trim();
-    if (!text || busy) return;
+    const attached = files;
+    if ((!text && !attached.length) || busy) return;
     const stop = new AbortController();
     abort.current = stop;
     follow.current = true;
     setInput("");
+    setFiles([]);
+    setFileError("");
     setBusy(true);
-    setMessages((m) => [...m, { role: "user", content: text, tools: [] }, { role: "assistant", content: "", tools: [] }]);
+    setMessages((m) => [...m, { role: "user", content: text, tools: [], files: attached }, { role: "assistant", content: "", tools: [] }]);
 
     try {
       const res = await api("/api/chat/stream", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sid.current, message: text }),
+        ...question(sid.current, text, attached),
         signal: stop.signal,
       });
-      if (!res.ok) throw new Error(await apiError(res));
+      if (!res.ok) {
+        // Nothing was asked: give the question back, to be changed and sent again.
+        setInput((now) => now || text);
+        setFiles((now) => (now.length ? now : attached));
+        throw new Error(await apiError(res));
+      }
       if (!res.body) throw new Error("no stream");
       const reader = res.body.getReader();
       const dec = new TextDecoder();
@@ -173,6 +238,7 @@ export function Chat({ title }: { title: string }) {
 
   function startOver() {
     sid.current = newSession();
+    for (const m of messages) release(m.files || []);
     setMessages([]);
     inputRef.current?.focus();
   }
@@ -187,7 +253,28 @@ export function Chat({ title }: { title: string }) {
   }
 
   return (
-    <div className="flex h-full flex-col">
+    <div
+      className="relative flex h-full flex-col"
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        setDrag(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDrag(false);
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer.files.length) return;
+        e.preventDefault();
+        setDrag(false);
+        add(Array.from(e.dataTransfer.files));
+      }}
+    >
+      {drag && (
+        <div className="pointer-events-none absolute inset-3 z-10 flex items-center justify-center rounded-lg border-2 border-dashed border-primary bg-card/90 font-medium">
+          Drop a log or a picture
+        </div>
+      )}
       <div
         ref={listRef}
         onScroll={(e) => {
@@ -208,8 +295,9 @@ export function Chat({ title }: { title: string }) {
             {messages.map((m, i) => {
               const running = busy && i === messages.length - 1;
               return m.role === "user" ? (
-                <div key={i} className="flex justify-end">
-                  <div className="max-w-[88%] whitespace-pre-wrap break-words rounded-lg bg-secondary px-3.5 py-2.5 text-[15px] leading-relaxed">{m.content}</div>
+                <div key={i} className="flex flex-col items-end gap-2">
+                  {m.files && m.files.length > 0 && <Files list={m.files} />}
+                  {m.content && <div className="max-w-[88%] whitespace-pre-wrap break-words rounded-lg bg-secondary px-3.5 py-2.5 text-[15px] leading-relaxed">{m.content}</div>}
                 </div>
               ) : (
                 <div key={i}>
@@ -229,33 +317,60 @@ export function Chat({ title }: { title: string }) {
           e.preventDefault();
           send();
         }}
-        className="mx-auto flex w-full max-w-[46rem] shrink-0 items-end gap-2 px-3 pb-3 pt-1 md:px-6 md:pb-6"
+        className="mx-auto w-full max-w-[46rem] shrink-0 space-y-2 px-3 pb-3 pt-1 md:px-6 md:pb-6"
       >
+        {files.length > 0 && <Files list={files} onRemove={remove} />}
+        {files.some((a) => a.preview) && (
+          <p className="text-[13px] text-muted-foreground">Pictures go to the AI service as they are, with any names in them. Names in logs are hidden.</p>
+        )}
+        {fileError && <p role="alert" className="text-sm text-destructive">{fileError}</p>}
+        <div className="flex items-end gap-2">
         {messages.length > 0 && (
           <Button type="button" variant="outline" size="icon" disabled={busy} onClick={startOver} aria-label="New chat" title="New chat" className="mb-[3px] md:mb-[5px]">
             <SquarePen className="h-[18px] w-[18px]" />
           </Button>
         )}
         <div className="flex min-w-0 flex-1 items-end rounded-lg border border-input bg-card p-[2px] focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
+          <input
+            ref={fileRef}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              const list = Array.from(e.target.files || []);
+              e.target.value = ""; // so that the same file can be chosen again
+              add(list);
+            }}
+          />
+          <Button type="button" variant="ghost" size="icon" disabled={files.length >= MAX_FILES} onClick={() => fileRef.current?.click()} aria-label="Attach a log or a picture" title="Attach a log or a picture">
+            <Paperclip className="h-[18px] w-[18px]" />
+          </Button>
           <Textarea
             ref={inputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={onKey}
+            onPaste={(e) => {
+              const list = Array.from(e.clipboardData.files);
+              if (!list.length) return;
+              e.preventDefault();
+              add(list);
+            }}
             aria-label="Your question"
             placeholder="Ask a question"
             rows={1}
-            className="max-h-40 focus-visible:outline-none"
+            className="max-h-40 pl-1 focus-visible:outline-none"
           />
           {busy ? (
             <Button type="button" variant="ghost" size="icon" onClick={() => abort.current?.abort()} aria-label="Stop" title="Stop">
               <Square className="h-4 w-4 fill-current" />
             </Button>
           ) : (
-            <Button type="submit" size="icon" disabled={!input.trim()} aria-label="Send" title="Send">
+            <Button type="submit" size="icon" disabled={!input.trim() && !files.length} aria-label="Send" title="Send">
               <ArrowUp className="h-5 w-5" />
             </Button>
           )}
+        </div>
         </div>
       </form>
     </div>
