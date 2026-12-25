@@ -1,22 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import ForceGraph3D from "react-force-graph-3d";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
 // @ts-expect-error no types shipped
 import fcose from "cytoscape-fcose";
-import { Network, Loader2, Search as SearchIcon, Boxes } from "lucide-react";
+import { Loader2, Search as SearchIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/primitives";
 import { api } from "@/lib/api";
 
 cytoscape.use(fcose);
 
+const ForceGraph3D = lazy(() => import("react-force-graph-3d")) as any;
+
 type GNode = { id: string; label: string; type: string; file?: string; seed?: boolean };
 type GEdge = { source: string; target: string; type: string };
 type Graph = { nodes: GNode[]; edges: GEdge[]; total?: number };
 
-// The 2D layout blocks the page while it runs: about a second for this many nodes,
-// minutes for ten times as many.
-const OVERVIEW = 1000;
+// The 2D layout blocks the page while it runs: a few seconds for this many nodes,
+// minutes for twenty times as many.
+const OVERVIEW = 500;
 
 // A node as a force engine sees it: our fields + the x/y/z it mutates in.
 type FNode = GNode & { x?: number; y?: number; z?: number };
@@ -58,8 +59,8 @@ const colorOf = (t: string, dark = true) => {
 
 // Theme-dependent chrome colors for the graph canvas (the type palette is shared).
 const PALETTE = (dark: boolean) => ({
-  bg: dark ? "#06080f" : "#f8fafc",
-  link: dark ? "#334155" : "#cbd5e1",
+  bg: dark ? "#13181b" : "#ffffff",
+  link: dark ? "#3b464d" : "#c3ccd1",
   nodeText: dark ? "#94a3b8" : "#475569",
   selBorder: dark ? "#e2e8f0" : "#0f172a",
   labelBg: dark ? "#0d1424" : "#ffffff",
@@ -314,25 +315,28 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
 
   return (
     <div className="flex h-full flex-col">
-      <form onSubmit={run} className="flex flex-wrap gap-2">
-        <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Seed the graph — e.g. resource definition controller, send path" className="min-w-[200px] flex-1" />
-        <Button type="submit" disabled={loading}>
-          {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <SearchIcon className="h-4 w-4" />} Explore
-        </Button>
+      <form onSubmit={run} className="flex shrink-0 flex-wrap gap-2 p-3 md:px-6 md:py-4">
+        <div className="flex min-w-0 basis-full gap-2 md:flex-1 md:basis-0">
+          <Input type="search" enterKeyHint="search" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Show what is around" placeholder="Show what is around a name" />
+          <Button type="submit" disabled={loading || !q.trim()} aria-label="Explore">
+            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <SearchIcon className="h-4 w-4" />}
+            <span className="hidden sm:inline">Explore</span>
+          </Button>
+        </div>
         <Button type="button" variant="outline" disabled={loading} onClick={() => loadAll()}>
-          <Boxes className="h-4 w-4" /> Overview
+          Overview
         </Button>
-        <Button type="button" variant="outline" disabled={loading} onClick={() => setFitSignal((s) => s + 1)}>
+        <Button type="button" variant="outline" disabled={loading || !shown} onClick={() => setFitSignal((s) => s + 1)}>
           Fit
         </Button>
-        {/* 2D / 3D toggle */}
-        <div className="flex overflow-hidden rounded-md border border-border">
+        <div role="group" aria-label="Dimensions" className="ml-auto flex overflow-hidden rounded-md border border-input md:ml-0">
           {(["2d", "3d"] as Mode[]).map((m) => (
             <button
               key={m}
               type="button"
+              aria-pressed={mode === m}
               onClick={() => setMode(m)}
-              className={`px-3 text-sm font-medium transition-colors ${mode === m ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-card"}`}
+              className={`px-3.5 text-sm font-medium ${mode === m ? "bg-primary text-primary-foreground" : "bg-card text-muted-foreground hover:text-foreground"}`}
             >
               {m.toUpperCase()}
             </button>
@@ -340,16 +344,21 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
         </div>
       </form>
 
-      <div ref={boxRef} className="relative mt-4 flex-1 overflow-hidden rounded-lg border border-border" style={{ background: PALETTE(dark).bg }}>
+      <div ref={boxRef} className="relative min-h-0 flex-1 overflow-hidden border-t border-border" style={{ background: PALETTE(dark).bg }}>
         {shown && mode === "2d" && <Graph2D nodes={data.nodes} links={data.links} selId={sel?.id} onPick={onPick} fitSignal={fitSignal} dark={dark} />}
-        {shown && mode === "3d" && dim.w > 0 && <Graph3D nodes={data.nodes} links={data.links} selId={sel?.id} onPick={onPick} dim={dim} fitSignal={fitSignal} dark={dark} />}
+        {shown && mode === "3d" && dim.w > 0 && (
+          <Suspense fallback={null}>
+            <Graph3D nodes={data.nodes} links={data.links} selId={sel?.id} onPick={onPick} dim={dim} fitSignal={fitSignal} dark={dark} />
+          </Suspense>
+        )}
 
         {!shown && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center text-muted-foreground">
-            <Network className="mb-3 h-8 w-8 text-primary" />
-            <p className="mb-4 text-sm">Render the knowledge graph — click a node to expand · {mode === "3d" ? "drag to orbit" : "drag to pan"} · scroll to zoom</p>
-            <Button onClick={() => loadAll()} disabled={loading}>
-              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Boxes className="h-4 w-4" />} Show {mode.toUpperCase()} graph
+          <div className="absolute inset-0 flex flex-col items-start justify-center px-6 md:items-center md:text-center">
+            <p className="max-w-[26rem] text-[15px] leading-relaxed text-muted-foreground">
+              See how things in the documentation relate. Search for a name, or start from the best-connected ones. Choose a node to see what it is linked to.
+            </p>
+            <Button onClick={() => loadAll()} disabled={loading} className="mt-4">
+              Show the overview
             </Button>
           </div>
         )}
@@ -359,14 +368,14 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
           </div>
         )}
         {sel && (
-          <div className="glass absolute bottom-3 left-3 max-w-sm rounded-lg p-3 text-sm">
-            <div className="font-mono font-medium text-primary">{sel.label}</div>
-            <div className="mt-0.5 text-xs text-muted-foreground">{sel.type}{sel.file ? ` · ${sel.file}` : ""}</div>
+          <div className="absolute bottom-3 left-3 max-w-[min(24rem,calc(100%-1.5rem))] rounded-md border border-border bg-card px-3 py-2 text-sm">
+            <div className="break-words font-medium">{sel.label}</div>
+            <div className="mt-0.5 break-all text-[13px] text-muted-foreground">{[sel.type, sel.file].filter(Boolean).join(", ")}</div>
           </div>
         )}
         {count && (
-          <div className="absolute right-3 top-3 rounded-md border border-border bg-card/70 px-2 py-1 text-xs text-muted-foreground">
-            {total > 0 && "best-connected "}{count.n.toLocaleString()}{total > 0 && ` of ${total.toLocaleString()}`} nodes · {count.e.toLocaleString()} edges · {mode.toUpperCase()}
+          <div className="pointer-events-none absolute right-3 top-3 rounded border border-border bg-card px-2 py-1 text-xs text-muted-foreground">
+            {total > 0 && "best-connected "}{count.n.toLocaleString()}{total > 0 && ` of ${total.toLocaleString()}`} nodes, {count.e.toLocaleString()} links
           </div>
         )}
       </div>

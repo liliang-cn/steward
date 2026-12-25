@@ -1,9 +1,8 @@
-import { useRef, useState } from "react";
-import { gsap } from "gsap";
-import { Search as SearchIcon, GitBranch, Loader2 } from "lucide-react";
+import { useState } from "react";
+import { Loader2, Search as SearchIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card, Input, Badge } from "@/components/ui/primitives";
-import { api } from "@/lib/api";
+import { Input } from "@/components/ui/primitives";
+import { api, apiError } from "@/lib/api";
 
 type Hit = { DocumentID: string; Content: string; Score: number };
 type Neighbor = { Name: string; Type: string; Via: string; Summary: string; FilePath: string };
@@ -13,34 +12,27 @@ export function Search() {
   const [hits, setHits] = useState<Hit[]>([]);
   const [neighbors, setNeighbors] = useState<Neighbor[]>([]);
   const [loading, setLoading] = useState(false);
-  const [done, setDone] = useState(false);
-  const gridRef = useRef<HTMLDivElement>(null);
+  const [asked, setAsked] = useState("");
+  const [error, setError] = useState("");
 
   async function run(e: React.FormEvent) {
     e.preventDefault();
-    if (!q.trim()) return;
+    if (!q.trim() || loading) return;
     setLoading(true);
-    setDone(false);
+    setError("");
     try {
       const r = await api("/api/search-graph", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query: q, top_k: 6 }),
       });
+      if (!r.ok) throw new Error(await apiError(r));
       const data = await r.json();
       setHits(data.hits || []);
       setNeighbors(data.related_via_graph || []);
-      setDone(true);
-      requestAnimationFrame(() => {
-        if (gridRef.current)
-          gsap.from(gridRef.current.querySelectorAll("[data-card]"), {
-            y: 18,
-            opacity: 0,
-            duration: 0.4,
-            stagger: 0.05,
-            ease: "power2.out",
-          });
-      });
+      setAsked(q.trim());
+    } catch (e: any) {
+      setError(e?.message || String(e));
     } finally {
       setLoading(false);
     }
@@ -48,50 +40,65 @@ export function Search() {
 
   return (
     <div className="flex h-full flex-col">
-      <form onSubmit={run} className="flex gap-2">
-        <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search code, docs & KB — e.g. replication sending path" />
-        <Button type="submit" disabled={loading}>
-          {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <SearchIcon className="h-4 w-4" />} Search
+      <form onSubmit={run} className="mx-auto flex w-full max-w-[56rem] shrink-0 gap-2 px-4 pt-4 md:px-6 md:pt-8">
+        <Input type="search" enterKeyHint="search" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search the documentation" placeholder="Search the documentation" />
+        <Button type="submit" disabled={loading || !q.trim()} aria-label="Search">
+          {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <SearchIcon className="h-4 w-4" />}
+          <span className="hidden sm:inline">Search</span>
         </Button>
       </form>
 
-      <div ref={gridRef} className="mt-4 flex-1 space-y-5 overflow-y-auto pr-1">
-        {done && hits.length === 0 && <p className="text-sm text-muted-foreground">No hits.</p>}
+      <div key={asked} className="mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <div className="mx-auto max-w-[56rem] space-y-8 px-4 pb-8 md:px-6">
+          {error && <p role="alert" className="text-destructive">{error}</p>}
+          {!asked && !error && <p className="text-[15px] text-muted-foreground">Finds passages by their words, without AI. Use the exact command, option or message you are looking for.</p>}
+          {asked && hits.length === 0 && <p className="text-[15px] text-muted-foreground">Nothing found for “{asked}”. Try fewer or other words.</p>}
 
-        {hits.length > 0 && (
-          <div className="space-y-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Hits</h3>
-            {hits.map((h, i) => (
-              <Card key={i} data-card className="p-3">
-                <div className="mb-1 flex items-center gap-2">
-                  <Badge variant="muted">{h.DocumentID}</Badge>
-                  <span className="text-xs text-muted-foreground">score {h.Score.toFixed(3)}</span>
-                </div>
-                <p className="line-clamp-3 text-sm text-foreground/90">{h.Content}</p>
-              </Card>
-            ))}
-          </div>
-        )}
+          {hits.length > 0 && (
+            <ol className="divide-y divide-border">
+              {hits.map((h, i) => (
+                <li key={i} className="py-4 first:pt-0">
+                  <Passage hit={h} />
+                </li>
+              ))}
+            </ol>
+          )}
 
-        {neighbors.length > 0 && (
-          <div className="space-y-2">
-            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              <GitBranch className="h-3.5 w-3.5" /> Related via graph
-            </h3>
-            {neighbors.map((n, i) => (
-              <Card key={i} data-card className="p-3">
-                <div className="mb-1 flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-sm text-primary">{n.Name}</span>
-                  <Badge variant="muted">{n.Type}</Badge>
-                  {n.Via && <Badge>←{n.Via}</Badge>}
-                  {n.FilePath && <span className="text-xs text-muted-foreground">{n.FilePath}</span>}
-                </div>
-                {n.Summary && <p className="line-clamp-2 text-sm text-foreground/80">{n.Summary}</p>}
-              </Card>
-            ))}
-          </div>
-        )}
+          {neighbors.length > 0 && (
+            <section>
+              <h2 className="mb-1 text-lg font-semibold">Related</h2>
+              <ul className="divide-y divide-border">
+                {neighbors.map((n, i) => (
+                  <li key={i} className="py-3">
+                    <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                      <span className="break-all font-medium">{n.Name}</span>
+                      <span className="break-all text-[13px] text-muted-foreground">{[n.Type, n.Via, n.FilePath].filter(Boolean).join(", ")}</span>
+                    </div>
+                    {n.Summary && <p className="mt-0.5 line-clamp-2 break-words text-sm text-muted-foreground">{n.Summary}</p>}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </div>
       </div>
     </div>
+  );
+}
+
+// Passage is one hit, cut short until it is opened.
+function Passage({ hit }: { hit: Hit }) {
+  const long = hit.Content.length > 320 || hit.Content.split("\n").length > 5;
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <h3 className="mb-1 break-all text-[15px] font-medium text-primary">{hit.DocumentID}</h3>
+      <p className={`whitespace-pre-line break-words text-[15px] leading-relaxed ${long && !open ? "line-clamp-5" : ""}`}>{hit.Content}</p>
+      {long && (
+        <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="min-h-[36px] text-sm font-medium text-primary hover:underline">
+          {open ? "Show less" : "Show all"}
+        </button>
+      )}
+    </>
   );
 }

@@ -95,7 +95,7 @@ POST /ask/stream     {question} or ?q=           → SSE token stream (falls bac
                                                    on `event: reset`, clear the text shown so far
 POST /diagnose       {question}                  → {answer}        (troubleshooting framing)
 POST /search         {query, top_k}              → {hits}
-GET  /graph/all      ?limit=1000                  → the best-connected nodes; without limit, all of them
+GET  /graph/all      ?limit=500                   → the best-connected nodes; without limit, all of them
 POST /search-graph   {query, top_k}              → {hits, related_via_graph}
 POST /analyze-log    multipart 'log' file OR {path}   → triage groups; ?diagnose=true adds AI root-cause
 GET  /runs           ?limit=50&status=&agent=         → recorded agent runs (CortexDB execution graph)
