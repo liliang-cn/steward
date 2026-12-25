@@ -12,7 +12,11 @@ cytoscape.use(fcose);
 
 type GNode = { id: string; label: string; type: string; file?: string; seed?: boolean };
 type GEdge = { source: string; target: string; type: string };
-type Graph = { nodes: GNode[]; edges: GEdge[] };
+type Graph = { nodes: GNode[]; edges: GEdge[]; total?: number };
+
+// The 2D layout blocks the page while it runs: about a second for this many nodes,
+// minutes for ten times as many.
+const OVERVIEW = 1000;
 
 // A node as a force engine sees it: our fields + the x/y/z it mutates in.
 type FNode = GNode & { x?: number; y?: number; z?: number };
@@ -225,6 +229,7 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
   const [loading, setLoading] = useState(false);
   const [shown, setShown] = useState(false);
   const [count, setCount] = useState<{ n: number; e: number } | null>(null);
+  const [total, setTotal] = useState(0);
   const [sel, setSel] = useState<GNode | null>(null);
   const [data, setData] = useState<{ nodes: FNode[]; links: FLink[] }>({ nodes: [], links: [] });
   const [dim, setDim] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -249,6 +254,7 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
 
   const merge = useCallback((g: Graph, replace: boolean) => {
     if (replace) {
+      setTotal(g.total || 0);
       nodeMap.current = new Map();
       linkKeys.current = new Set();
       links.current = [];
@@ -275,7 +281,7 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
     setLoading(true);
     setSel(null);
     try {
-      const r = await api("/api/graph/all");
+      const r = await api(`/api/graph/all?limit=${OVERVIEW}`);
       merge((await r.json()) as Graph, true);
     } finally {
       setLoading(false);
@@ -314,7 +320,7 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
           {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <SearchIcon className="h-4 w-4" />} Explore
         </Button>
         <Button type="button" variant="outline" disabled={loading} onClick={() => loadAll()}>
-          <Boxes className="h-4 w-4" /> All
+          <Boxes className="h-4 w-4" /> Overview
         </Button>
         <Button type="button" variant="outline" disabled={loading} onClick={() => setFitSignal((s) => s + 1)}>
           Fit
@@ -360,7 +366,7 @@ export function GraphView({ theme = "dark" }: { theme?: "light" | "dark" }) {
         )}
         {count && (
           <div className="absolute right-3 top-3 rounded-md border border-border bg-card/70 px-2 py-1 text-xs text-muted-foreground">
-            {count.n} nodes · {count.e} edges · {mode.toUpperCase()}
+            {total > 0 && "best-connected "}{count.n.toLocaleString()}{total > 0 && ` of ${total.toLocaleString()}`} nodes · {count.e.toLocaleString()} edges · {mode.toUpperCase()}
           </div>
         )}
       </div>

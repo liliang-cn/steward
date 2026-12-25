@@ -10,10 +10,9 @@
 package loganalyze
 
 import (
-	"archive/tar"
-	"archive/zip"
 	"bufio"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -65,6 +64,8 @@ type Report struct {
 const (
 	maxFileBytes = 64 << 20 // skip files larger than 64 MiB
 	maxParallel  = 4        // files scanned at once
+	maxPending   = 64       // files scanned and not yet merged
+	maxGroups    = 10_000   // distinct problems told apart
 	maxContext   = 8        // backtrace lines captured after a trigger
 	binarySniff  = 8000     // bytes inspected for NUL to detect binary
 )
@@ -150,7 +151,7 @@ func Resolve(path string) (root string, cleanup func(), error error) {
 		if err != nil {
 			return "", noop, err
 		}
-		if err := extractTar(path, dir); err != nil {
+		if err := newUnpacker(dir).tar(path); err != nil {
 			os.RemoveAll(dir)
 			return "", noop, err
 		}
@@ -160,7 +161,7 @@ func Resolve(path string) (root string, cleanup func(), error error) {
 		if err != nil {
 			return "", noop, err
 		}
-		if err := extractZip(path, dir); err != nil {
+		if err := newUnpacker(dir).zip(path); err != nil {
 			os.RemoveAll(dir)
 			return "", noop, err
 		}
@@ -170,8 +171,7 @@ func Resolve(path string) (root string, cleanup func(), error error) {
 		if err != nil {
 			return "", noop, err
 		}
-		out := filepath.Join(dir, strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
-		if err := decompressTo(path, out); err != nil {
+		if err := newUnpacker(dir).single(path); err != nil {
 			os.RemoveAll(dir)
 			return "", noop, err
 		}
@@ -181,25 +181,76 @@ func Resolve(path string) (root string, cleanup func(), error error) {
 	}
 }
 
+// groups collects findings by problem. It keeps one sample and a count of each: a
+// log can repeat an error a million times.
+type groups struct {
+	findings int
+	bySig    map[string]*Group
+}
+
+func newGroups() *groups { return &groups{bySig: map[string]*Group{}} }
+
+func (gs *groups) merge(from *groups) {
+	gs.findings += from.findings
+	for sig, g := range from.bySig {
+		gs.add(sig, *g)
+	}
+}
+
+func (gs *groups) add(sig string, from Group) {
+	g := gs.bySig[sig]
+	if g == nil {
+		if len(gs.bySig) < maxGroups {
+			gs.bySig[sig] = &from
+		}
+		return
+	}
+	g.Count += from.Count
+	if sevRank(from.Severity) < sevRank(g.Severity) {
+		g.Severity = from.Severity // keep the most severe label
+	}
+	if len(from.Sample.Context) > len(g.Sample.Context) {
+		g.Sample = from.Sample // prefer the richest sample (with backtrace)
+	}
+	for _, f := range from.Files {
+		if !contains(g.Files, f) {
+			g.Files = append(g.Files, f)
+		}
+	}
+}
+
 // Analyze walks root and returns a ranked report. domainPatterns are the active
 // domain's compiled error_patterns (may be empty); they augment generic detection.
 // Secrets are removed from every finding; domainSecrets adds the product's own
 // patterns (group 1 = the value) to the generic ones.
 func Analyze(root string, domainPatterns []*regexp.Regexp, domainSecrets ...*regexp.Regexp) (*Report, error) {
+	return AnalyzeContext(context.Background(), root, domainPatterns, domainSecrets...)
+}
+
+// AnalyzeContext is Analyze that stops with ctx's error when ctx ends. A log of
+// nothing but errors takes about a minute for every 50 MB.
+func AnalyzeContext(ctx context.Context, root string, domainPatterns []*regexp.Regexp, domainSecrets ...*regexp.Regexp) (*Report, error) {
 	rep := &Report{Root: root}
-	bySig := map[string]*Group{}
+	all := newGroups()
 
 	// Files are scanned concurrently and merged in walk order, so the report does
-	// not depend on timing. The limit bounds memory: a file is held whole.
-	type scan struct {
-		findings []Finding
-		ok       bool
-	}
-	var pending []chan scan
+	// not depend on timing. The limits bound memory: a file is held whole while it
+	// is read, and its groups until they are merged.
+	var pending []chan *groups
 	slots := make(chan struct{}, min(maxParallel, runtime.GOMAXPROCS(0)))
+	mergeFirst := func() {
+		found := <-pending[0]
+		pending = pending[1:]
+		if found == nil {
+			rep.FilesSkipped++
+			return
+		}
+		rep.FilesScanned++
+		all.merge(found)
+	}
 
 	walk := func(path string, isDir bool, size int64) {
-		if isDir {
+		if isDir || ctx.Err() != nil {
 			return
 		}
 		rep.FilesTotal++
@@ -211,13 +262,15 @@ func Analyze(root string, domainPatterns []*regexp.Regexp, domainSecrets ...*reg
 			rep.FilesSkipped++
 			return
 		}
-		result := make(chan scan, 1)
+		if len(pending) >= maxPending {
+			mergeFirst()
+		}
+		result := make(chan *groups, 1)
 		pending = append(pending, result)
 		slots <- struct{}{}
 		go func() {
 			defer func() { <-slots }()
-			findings, ok := scanFile(path, rel, domainPatterns, domainSecrets)
-			result <- scan{findings, ok}
+			result <- scanFile(ctx, path, rel, domainPatterns, domainSecrets)
 		}()
 	}
 
@@ -240,34 +293,14 @@ func Analyze(root string, domainPatterns []*regexp.Regexp, domainSecrets ...*reg
 		walk(root, false, info.Size())
 	}
 
-	for _, result := range pending {
-		res := <-result
-		if !res.ok {
-			rep.FilesSkipped++
-			continue
-		}
-		rep.FilesScanned++
-		for _, f := range res.findings {
-			rep.Findings++
-			g := bySig[f.Signature]
-			if g == nil {
-				g = &Group{Signature: f.Signature, Severity: f.Severity, Sample: f}
-				bySig[f.Signature] = g
-			}
-			g.Count++
-			if sevRank(f.Severity) < sevRank(g.Severity) {
-				g.Severity = f.Severity // keep the most severe label
-			}
-			if len(f.Context) > len(g.Sample.Context) {
-				g.Sample = f // prefer the richest sample (with backtrace)
-			}
-			if !contains(g.Files, f.File) {
-				g.Files = append(g.Files, f.File)
-			}
-		}
+	for len(pending) > 0 {
+		mergeFirst()
 	}
-
-	for _, g := range bySig {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rep.Findings = all.findings
+	for _, g := range all.bySig {
 		rep.Groups = append(rep.Groups, *g)
 	}
 	// Rank by a relevance score, not raw count: a hard crash with a backtrace must
@@ -310,28 +343,28 @@ func score(g Group) float64 {
 	return s
 }
 
-// scanFile reads a text file and extracts findings. Returns ok=false if the file
+// scanFile reads a text file and extracts findings. Returns nil if the file
 // can't be read or sniffs as binary. A .gz or .xz file, such as a rotated log, is
 // decompressed as it is read; the size limit then applies to its contents.
-func scanFile(path, rel string, domainPatterns, domainSecrets []*regexp.Regexp) ([]Finding, bool) {
+func scanFile(ctx context.Context, path, rel string, domainPatterns, domainSecrets []*regexp.Regexp) *groups {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	defer f.Close()
 
 	src, err := decompressor(path, f)
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	limited := &io.LimitedReader{R: src, N: maxFileBytes + 1}
 	r := bufio.NewReaderSize(limited, binarySniff)
 	head, _ := r.Peek(binarySniff)
 	if containsNUL(head) {
-		return nil, false
+		return nil
 	}
 
-	var out []Finding
+	out := newGroups()
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 256*1024), 4*1024*1024)
 	lines := make([]string, 0, 1024)
@@ -339,12 +372,15 @@ func scanFile(path, rel string, domainPatterns, domainSecrets []*regexp.Regexp) 
 		lines = append(lines, sc.Text())
 	}
 	if limited.N <= 0 {
-		return nil, false // over the limit once decompressed
+		return nil // over the limit once decompressed
 	}
 	if err := sc.Err(); err != nil && !errors.Is(err, bufio.ErrTooLong) {
-		return nil, false // corrupt: count it as skipped, not as read
+		return nil // corrupt: count it as skipped, not as read
 	}
 	for i, line := range lines {
+		if i%1000 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		sev, msg, src := classify(line, domainPatterns)
 		if sev == "" {
 			continue
@@ -377,9 +413,10 @@ func scanFile(path, rel string, domainPatterns, domainSecrets []*regexp.Regexp) 
 			}
 			break
 		}
-		out = append(out, fnd)
+		out.findings++
+		out.add(fnd.Signature, Group{Signature: fnd.Signature, Severity: fnd.Severity, Count: 1, Files: []string{rel}, Sample: fnd})
 	}
-	return out, true
+	return out
 }
 
 // classify returns the severity, message, and detector source for a line, or an
@@ -499,92 +536,6 @@ func decompressor(src string, f io.Reader) (io.Reader, error) {
 		return xz.NewReader(bufio.NewReader(f))
 	}
 	return f, nil
-}
-
-func extractTar(src, dst string) error {
-	f, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	r, err := decompressor(src, f)
-	if err != nil {
-		return err
-	}
-	tr := tar.NewReader(r)
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if err := writeMember(dst, hdr.Name, hdr.FileInfo().IsDir(), hdr.FileInfo().Mode(), tr); err != nil {
-			return err
-		}
-	}
-}
-
-func extractZip(src, dst string) error {
-	zr, err := zip.OpenReader(src)
-	if err != nil {
-		return err
-	}
-	defer zr.Close()
-	for _, zf := range zr.File {
-		rc, err := zf.Open()
-		if err != nil {
-			return err
-		}
-		err = writeMember(dst, zf.Name, zf.FileInfo().IsDir(), zf.Mode(), rc)
-		rc.Close()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// writeMember safely writes one archive member under dst, guarding against path
-// traversal (zip-slip).
-func writeMember(dst, name string, isDir bool, mode os.FileMode, r io.Reader) error {
-	target := filepath.Join(dst, name)
-	if !strings.HasPrefix(target, filepath.Clean(dst)+string(os.PathSeparator)) && target != filepath.Clean(dst) {
-		return fmt.Errorf("unsafe path in archive: %s", name)
-	}
-	if isDir {
-		return os.MkdirAll(target, 0o755)
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
-	}
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	_, err = io.Copy(out, r)
-	return err
-}
-
-func decompressTo(src, dst string) error {
-	f, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	r, err := decompressor(src, f)
-	if err != nil {
-		return err
-	}
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	_, err = io.Copy(out, r)
-	return err
 }
 
 // Render returns a human-readable triage report (top n groups).

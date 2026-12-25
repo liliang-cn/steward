@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,8 +41,9 @@ type Server struct {
 	dom        *domain.Domain
 	convMemory bool // cross-session conversation memory on /chat
 	opts       Options
-	limiter    *ipLimiter // rate limit on LLM endpoints
-	mu         sync.Mutex // serializes LLM agent runs (one ReAct loop at a time)
+	limiter    *ipLimiter    // rate limit on LLM endpoints
+	analyzing  chan struct{} // slots for log analysis
+	mu         sync.Mutex    // serializes LLM agent runs (one ReAct loop at a time)
 }
 
 // Options is what a Server allows and to whom. The zero value is the closed one.
@@ -67,7 +69,7 @@ type Options struct {
 
 // New builds a Server. Pass svc=nil for a search-only (no-LLM) deployment.
 func New(svc *agent.Service, store *knowledge.Store, dom *domain.Domain, o Options) *Server {
-	return &Server{svc: svc, store: store, dom: dom, convMemory: o.ConvMemory, opts: o, limiter: newIPLimiter(o.RatePerMin)}
+	return &Server{svc: svc, store: store, dom: dom, convMemory: o.ConvMemory, opts: o, limiter: newIPLimiter(o.RatePerMin), analyzing: make(chan struct{}, 2)}
 }
 
 func (s *Server) user(r *http.Request) string {
@@ -677,7 +679,8 @@ func (s *Server) handleSearchGraph(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGraphAll(w http.ResponseWriter, r *http.Request) {
-	gv, err := s.store.AllGraph(r.Context())
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit")) // the best-connected ones; 0 = all
+	gv, err := s.store.AllGraph(r.Context(), limit)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "graph failed: "+err.Error())
 		return
@@ -717,6 +720,9 @@ func (s *Server) handleGraphExpand(w http.ResponseWriter, r *http.Request) {
 // "log" — a file/dir-archive .tar.gz/.tar.xz/.zip/.gz/.xz or a plain log) or a JSON body
 // {"path": "<server-side path>"}. With ?diagnose=true and an LLM configured, it
 // also returns a grounded AI root-cause.
+// analyzeTimeout bounds reading one upload; the AI diagnosis comes after it.
+const analyzeTimeout = 5 * time.Minute
+
 func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "use POST")
@@ -736,14 +742,31 @@ func (s *Server) handleAnalyzeLog(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cleanup()
 
+	// Each may take gigabytes of disk and memory for a while.
+	select {
+	case s.analyzing <- struct{}{}:
+		defer func() { <-s.analyzing }()
+	case <-r.Context().Done():
+		return
+	}
 	root, rcleanup, err := loganalyze.Resolve(path)
+	if errors.Is(err, loganalyze.ErrTooLarge) {
+		writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "resolve: "+err.Error())
 		return
 	}
 	defer rcleanup()
 
-	rep, err := loganalyze.Analyze(root, s.dom.ErrorPatterns, s.dom.SecretPatterns...)
+	ctx, cancel := context.WithTimeout(r.Context(), analyzeTimeout)
+	defer cancel()
+	rep, err := loganalyze.AnalyzeContext(ctx, root, s.dom.ErrorPatterns, s.dom.SecretPatterns...)
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeErr(w, http.StatusRequestEntityTooLarge, "reading the logs takes too long; take only the ones that matter")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "analyze: "+err.Error())
 		return

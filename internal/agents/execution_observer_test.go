@@ -110,7 +110,7 @@ func TestBuild_ExecutionAuditAndPromptCache(t *testing.T) {
 	}
 
 	// Ensure execution graph writes did NOT pollute the product knowledge graph.
-	gv, err := store.AllGraph(context.Background())
+	gv, err := store.AllGraph(context.Background(), 0)
 	if err != nil {
 		t.Fatalf("AllGraph: %v", err)
 	}
